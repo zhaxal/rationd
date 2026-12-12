@@ -42,7 +42,6 @@ import SettingsTab from "@/components/SettingsTab";
 import ShortcutsModal from "@/components/ShortcutsModal";
 import WorkoutCard from "@/components/WorkoutCard";
 import WorkoutNavigator from "@/components/WorkoutNavigator";
-import WorkoutProgressCard from "@/components/WorkoutProgressCard";
 import WorkoutSummaryCard from "@/components/WorkoutSummaryCard";
 import WorkoutImportModal from "@/components/WorkoutImportModal";
 import DayTransition from "@/components/DayTransition";
@@ -982,11 +981,7 @@ function Dashboard() {
             />
           </DayTransition>
 
-          <div className="mt-3 space-y-2">
-            <WorkoutProgressCard
-              weightUnit={goals.weightUnit || "kg"}
-              refreshTrigger={workoutRefreshKey}
-            />
+          <div className="mt-3">
             <WorkoutSummaryCard
               weightUnit={goals.weightUnit || "kg"}
               refreshTrigger={workoutRefreshKey}
