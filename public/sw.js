@@ -1,8 +1,8 @@
-const VERSION = "v5";
+const VERSION = "v6";
 const SHELL = `diet-shell-${VERSION}`;
 const ASSETS = `diet-assets-${VERSION}`;
 
-const SHELL_ROUTES = ["/", "/workout", "/settings", "/login", "/register"];
+const SHELL_ROUTES = ["/", "/login", "/register"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

@@ -1,87 +1,147 @@
-interface MeterFillProps {
-  fraction: number;
-  over?: boolean;
-  className?: string;
-}
+"use client";
 
-export function MeterFill({ fraction, over = false, className = "" }: MeterFillProps) {
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+import { useEffect, useState } from "react";
+
+export function MeterFill({
+  progress,
+  over = false,
+  color,
+}: {
+  progress: number;
+  over?: boolean;
+  color?: string;
+}) {
+  const boundedProgress = Math.min(100, Math.max(0, progress));
+  const [renderedProgress, setRenderedProgress] = useState(0);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => setRenderedProgress(boundedProgress));
+    return () => window.cancelAnimationFrame(frame);
+  }, [boundedProgress]);
+
   return (
     <div
-      className={`h-full origin-left transition-transform duration-300 ${className}`}
+      aria-hidden="true"
+      className="motion-meter-fill h-full w-full"
       style={{
-        transform: `scaleX(${clamped})`,
-        background: over ? "var(--over)" : "var(--accent)",
+        transform: `scaleX(${renderedProgress / 100})`,
+        background: color ?? (over ? "var(--over)" : "var(--accent)"),
       }}
     />
   );
 }
 
-interface MeterProps {
-  label: string;
-  value: number;
-  goal: number | null;
-  unit?: string;
-  size?: "sm" | "lg";
-  bound?: "min" | "max";
-}
-
-export default function Meter({
+// Horizontal readout: label, value/goal, and a thin bar. Packs far more per
+// screen than a ring and reads left-to-right like an instrument scale.
+export function Meter({
   label,
   value,
+  current,
   goal,
   unit = "g",
   size = "sm",
   bound,
-}: MeterProps) {
-  const displayVal = Math.round(value * 10) / 10;
-  const hasGoal = goal !== null && goal > 0;
-  const over = hasGoal && value > goal;
-  const overBy = over ? Math.round((value - goal) * 10) / 10 : 0;
-  const fraction = hasGoal ? (over ? 1 : value / goal) : 0;
-  const tickPct = hasGoal && over ? (goal / value) * 100 : null;
+}: {
+  label: string;
+  value?: number;
+  current?: number;
+  goal: number | null;
+  unit?: string;
+  size?: "sm" | "lg";
+  /** Whether the goal is a floor to clear or a ceiling to stay under. Budgets
+      leave it unset. The six nutrients are not one kind of thing, and a bar
+      that reads the same for all of them turns "95% of your sugar" into an
+      achievement. The distinction is typographic on purpose: the system has
+      exactly three number colours and this is not allowed to be a fourth. */
+  bound?: "min" | "max";
+}) {
+  const actualValue = value ?? current ?? 0;
+  const over = goal ? actualValue > goal : false;
+  // Past the goal the track re-scales to the value, so the goal becomes a tick
+  // inside the bar rather than the end of it. Clamping at 100% drew 165/150
+  // and 300/150 as the same full bar — the instrument stopped measuring at
+  // exactly the point the measurement got interesting.
+  const pct = goal ? (over ? 100 : (actualValue / goal) * 100) : 0;
+  const goalTickPct = goal && over ? (goal / actualValue) * 100 : null;
+  const shown = Math.round(actualValue * 10) / 10;
+  const overBy = goal && over ? Math.round((actualValue - goal) * 10) / 10 : null;
+  const lg = size === "lg";
 
   return (
-    <div className="space-y-1">
-      <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="text-ink-dim uppercase tracking-wider text-2xs">
+    <div className="flex min-w-0 flex-col">
+      <div className="flex min-w-0 flex-col gap-0.5 min-[560px]:flex-row min-[560px]:items-baseline min-[560px]:justify-between min-[560px]:gap-2">
+        <span className="text-2xs uppercase tracking-wider text-ink-faint">
           {label}
-          {bound === "min" && <span className="text-ink-faint ml-1">min</span>}
-          {bound === "max" && <span className="text-ink-faint ml-1">max</span>}
         </span>
-        <span className="num">
-          <span className={over ? "text-over font-semibold" : "text-ink font-semibold"}>
-            {displayVal}
+        <span className="num min-w-0 [overflow-wrap:anywhere] text-ink-dim" style={{ fontSize: lg ? 13 : 11 }}>
+          <span
+            className="font-semibold"
+            style={{ color: over ? "var(--over)" : "var(--ink)" }}
+          >
+            {shown}
           </span>
-          {unit && <span className="text-ink-faint ml-0.5">{unit}</span>}
-          {hasGoal && (
-            <span className="text-ink-faint">
-              {" "}
-              / {goal}
-              {over && <span className="text-over ml-1">(+{overBy} over)</span>}
+          {goal ? `/${goal}` : ""}
+          <span className="text-ink-faint">{unit}</span>
+          {goal && bound ? (
+            <span className="text-ink-faint"> {bound}</span>
+          ) : null}
+          {/* Hue alone carried "over" before this, which is a WCAG 1.4.1
+              failure on the app's core content and says nothing about by how
+              much. The readout above the bar already prints "left"/"over" for
+              calories; the six meters now share its vocabulary. */}
+          {overBy !== null ? (
+            <span
+              className="font-semibold"
+              style={{ color: "var(--over)" }}
+            >
+              {" "}+{overBy} over
             </span>
-          )}
+          ) : null}
         </span>
       </div>
-
-      {hasGoal ? (
+      <div className="h-1 shrink-0" aria-hidden="true" />
+      {/* No goal means no rail. An empty track reads as "you have eaten nothing"
+          rather than "no target set" — a hairline says unset without lying. */}
+      {goal ? (
         <div
-          className={`relative w-full overflow-hidden rounded-sm ${
-            size === "lg" ? "h-2" : "h-1.5"
-          }`}
-          style={{ background: "var(--line-soft)" }}
+          role="progressbar"
+          aria-label={`${label} progress`}
+          aria-valuenow={shown}
+          aria-valuemin={0}
+          aria-valuemax={goal}
+          aria-valuetext={
+            overBy !== null
+              ? `${shown} of ${goal} ${unit}, ${overBy} ${unit} over goal`
+              : `${shown} of ${goal} ${unit}`
+          }
+          className="relative mt-auto w-full overflow-hidden rounded-sm"
+          style={{ height: lg ? 6 : 4, marginTop: "auto", background: "var(--line-soft)" }}
         >
-          <MeterFill fraction={fraction} over={over} />
-          {tickPct !== null && (
-            <div
-              className="absolute inset-y-0 w-px"
-              style={{ left: `${tickPct}%`, background: "var(--panel)" }}
+          <MeterFill progress={pct} over={over} />
+          {/* Where the goal sits inside an overshooting bar. At 165/150 it
+              stands near the end; at 300/150 it stands at the middle. The
+              shape differs, not just the colour. */}
+          {goalTickPct !== null ? (
+            <span
+              aria-hidden="true"
+              className="absolute top-0 h-full"
+              style={{
+                left: `${goalTickPct}%`,
+                width: 1,
+                background: "var(--panel)",
+              }}
             />
-          )}
+          ) : null}
         </div>
       ) : (
-        <div className="h-px w-full" style={{ background: "var(--line)" }} />
+        <div
+          className="mt-auto w-full"
+          style={{ height: 1, marginTop: "auto", background: "var(--line)" }}
+          aria-hidden="true"
+        />
       )}
     </div>
   );
 }
+
+export default Meter;

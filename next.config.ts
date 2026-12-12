@@ -16,7 +16,7 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   output: "standalone",
   devIndicators: false,
-  serverExternalPackages: ["better-sqlite3"],
+  serverExternalPackages: ["better-sqlite3", "pg-native"],
   outputFileTracingIncludes: {
     "/api/scalar.js": [
       "./node_modules/@scalar/api-reference/dist/browser/standalone.js",

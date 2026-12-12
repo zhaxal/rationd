@@ -1,1265 +1,1047 @@
-import type { GetServerSideProps } from "next";
-import { fromNodeHeaders } from "better-auth/node";
-import Head from "next/head";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSnackbar } from "notistack";
-import { db } from "@/database";
-import { auth } from "@/lib/auth";
-import { resizePortion, restateAmount } from "@/lib/entry-portion";
-import { type Macros } from "@/lib/macros";
+import { useIsomorphicLayoutEffect } from "@/lib/motion";
 import {
-  consumedAtFor,
-  formatTime,
-  isValidCalendarDate,
-  localDateInTz,
-  prettyDate,
-  shiftDate,
-  stripEnding,
-  todayStr,
-  weekEnding,
-} from "@/lib/time";
+  api,
+  type FoodEntry,
+  type Summary,
+  type Goals,
+  type WeightLog,
+  type Favorite,
+  type RecentFood,
+  type Trends,
+  type TrendRange,
+} from "@/lib/api-client";
+import { todayStr, shiftDate, stripEnding, weekEnding } from "@/lib/time-client";
+import { createLatestRequest } from "@/lib/latest-request";
+import { clearFoodDrafts, clearFoodDraftsUnless } from "@/lib/food-draft";
 import {
-  comparableUnits,
-  formatQuantity,
-  isWeightUnit,
-  MEALS,
-  mealForNow,
-  QUANTITY_UNITS,
-  unitLabel,
-  type MealType,
-  type QuantityUnit,
-  type WeightUnit,
-} from "@/lib/units";
-import AddFoodModal, {
+  clearAllWorkoutDrafts,
+  clearWorkoutDraftsUnless,
+  clearWorkoutSessionCache,
+} from "@/lib/workout-cache";
+import {
+  clearSnapshot,
+  clearSnapshotUnless,
+  readSnapshot,
+  writeSnapshot,
+} from "@/lib/offline-cache";
+import {
+  addManyToTray,
   addToTray,
-  type FavoriteItem,
-  type RecentFoodItem,
-} from "@/components/AddFoodModal";
-import BottomNav from "@/components/BottomNav";
-import Meter, { MeterFill } from "@/components/Meter";
-import { LineChart } from "@/components/MiniChart";
-import TrendsCard from "@/components/TrendsCard";
+  clearTray,
+  clearTrayUnless,
+  readTray,
+  removeFromTray,
+  type CopiedItem,
+} from "@/lib/copied";
+import { ToastProvider, useToast } from "@/components/Toast";
+import BottomNav, { type Tab } from "@/components/BottomNav";
+import FoodTab, { type Meal } from "@/components/FoodTab";
+import SettingsTab from "@/components/SettingsTab";
+import ShortcutsModal from "@/components/ShortcutsModal";
+import WorkoutCard from "@/components/WorkoutCard";
+import WorkoutNavigator from "@/components/WorkoutNavigator";
+import WorkoutProgressCard from "@/components/WorkoutProgressCard";
+import WorkoutSummaryCard from "@/components/WorkoutSummaryCard";
+import WorkoutImportModal from "@/components/WorkoutImportModal";
+import DayTransition from "@/components/DayTransition";
+import CrossFade from "@/components/CrossFade";
+import { DashboardSkeleton } from "@/components/DayLoadingSkeleton";
 
-interface GoalsProps {
-  dailyCalories: number | null;
-  dailyProtein: number | null;
-  dailyCarbs: number | null;
-  dailyFat: number | null;
-  dailyFiber: number | null;
-  dailySugar: number | null;
-  dailySodium: number | null;
-  weightUnit: WeightUnit;
-  timezone: string;
+// The meal a one-tap log lands in follows the clock, not a stale select. Whatever
+// this returns is shown on screen before anything is logged, never inferred silently.
+function mealForNow(): Meal {
+  const h = new Date().getHours();
+  if (h < 10) return "breakfast";
+  if (h < 15) return "lunch";
+  if (h < 21) return "dinner";
+  return "snack";
 }
 
-interface HomeProps {
-  userId: string;
-  email: string;
-  initialGoals: GoalsProps;
-  initialOpenTrends: boolean;
-}
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-interface EntryItem extends Macros {
-  id: string;
-  name: string;
-  mealType: MealType;
-  productId: string | null;
-  quantity: number | null;
-  quantityUnit: QuantityUnit | null;
-  source: string;
-  consumedAt: string;
-}
-
-interface WeightItem {
-  id: string;
-  weight: number;
-  weightKg: number;
-  enteredUnit: WeightUnit;
-  loggedAt: string;
-}
-
-const OFFLINE_KEY = "diet.offline.v1";
-
-export const getServerSideProps = (async (context) => {
-  const session = await auth.api.getSession({
-    headers: fromNodeHeaders(context.req.headers),
-  });
-  if (!session) {
-    return {
-      redirect: {
-        destination: "/login",
-        permanent: false,
-      },
-    };
-  }
-
-  const tab = context.query.tab;
-  if (tab === "workout") {
-    return { redirect: { destination: "/workout", permanent: false } };
-  }
-  if (tab === "settings") {
-    return { redirect: { destination: "/settings", permanent: false } };
-  }
-
-  const user = await db
-    .selectFrom("user")
-    .selectAll()
-    .where("id", "=", session.user.id)
-    .executeTakeFirst();
-
-  if (!user) {
-    return { redirect: { destination: "/login", permanent: false } };
-  }
-
-  return {
-    props: {
-      userId: user.id,
-      email: user.email,
-      initialGoals: {
-        dailyCalories: user.daily_calories,
-        dailyProtein: user.daily_protein,
-        dailyCarbs: user.daily_carbs,
-        dailyFat: user.daily_fat,
-        dailyFiber: user.daily_fiber,
-        dailySugar: user.daily_sugar,
-        dailySodium: user.daily_sodium,
-        weightUnit: isWeightUnit(user.weight_unit) ? user.weight_unit : "kg",
-        timezone: user.timezone,
-      },
-      initialOpenTrends: tab === "trends",
-    },
-  };
-}) satisfies GetServerSideProps<HomeProps>;
-
-export default function FoodPage({
-  userId,
-  initialGoals,
-  initialOpenTrends,
-}: HomeProps) {
-  const router = useRouter();
-  const { enqueueSnackbar, closeSnackbar } = useSnackbar();
-
-  const [today, setToday] = useState(todayStr);
-  const [date, setDate] = useState(todayStr);
-  const [goals, setGoals] = useState<GoalsProps>(initialGoals);
-  const [entries, setEntries] = useState<EntryItem[]>([]);
-  const [dayCalories, setDayCalories] = useState<Record<string, number>>({});
-  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
-  const [recent, setRecent] = useState<RecentFoodItem[]>([]);
-  const [weightLogs, setWeightLogs] = useState<WeightItem[]>([]);
-  const [loadingDay, setLoadingDay] = useState(true);
-  const [staleAt, setStaleAt] = useState<number | null>(null);
-
-  const [meal, setMeal] = useState<MealType>(() => mealForNow());
-  const [showAdd, setShowAdd] = useState(false);
-  const [quickFilter, setQuickFilter] = useState("");
-  const [pendingQuick, setPendingQuick] = useState<{
-    name: string;
-    macros: Macros;
-    productId?: string | null;
-    quantity?: number | null;
-    quantityUnit?: QuantityUnit | null;
-  } | null>(null);
-  const [showMicro, setShowMicro] = useState(
-    Boolean(initialGoals.dailyFiber || initialGoals.dailySugar || initialGoals.dailySodium),
-  );
-  const [trendsOpen, setTrendsOpen] = useState(initialOpenTrends);
-  const [weightTrendOpen, setWeightTrendOpen] = useState(false);
-  const [weightInput, setWeightInput] = useState("");
-  const [savingWeight, setSavingWeight] = useState(false);
-
-  const [editingEntry, setEditingEntry] = useState<EntryItem | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editMeal, setEditMeal] = useState<MealType>("snack");
-  const [editQty, setEditQty] = useState("");
-  const [editUnit, setEditUnit] = useState<QuantityUnit>("g");
-  const [editCal, setEditCal] = useState("");
-  const [editPro, setEditPro] = useState("");
-  const [editCarb, setEditCarb] = useState("");
-  const [editFat, setEditFat] = useState("");
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  const stripEnd = stripEnding(date, today);
-  const weekDays = useMemo(() => weekEnding(stripEnd), [stripEnd]);
-  const reqSeq = useRef(0);
-
-  // Sync URL ?d= parameter
-  useEffect(() => {
-    const qd = typeof router.query.d === "string" ? router.query.d : "";
-    if (qd && isValidCalendarDate(qd)) {
-      setDate(qd > today ? today : qd);
-    }
-  }, [router.query.d, today]);
-
-  // Sync browser timezone automatically
-  useEffect(() => {
-    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (browserTz && browserTz !== goals.timezone) {
-      fetch("/api/goals", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ timezone: browserTz }),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((json) => {
-          if (json?.goals) setGoals(json.goals);
-        })
-        .catch(() => {});
-    }
-  }, [goals.timezone]);
-
-  const loadAccountData = useCallback(async () => {
-    try {
-      const [gRes, fRes, wRes] = await Promise.all([
-        fetch("/api/goals"),
-        fetch("/api/favorites"),
-        fetch("/api/weight"),
-      ]);
-      if (gRes.ok) {
-        const gj = await gRes.json();
-        if (gj.goals) setGoals(gj.goals);
-      }
-      if (fRes.ok) {
-        const fj = await fRes.json();
-        setFavorites(fj.favorites || []);
-        setRecent(fj.recent || []);
-      }
-      if (wRes.ok) {
-        const wj = await wRes.json();
-        setWeightLogs(wj.logs || []);
-      }
-    } catch {}
-  }, []);
-
-  const loadDay = useCallback(
-    async (targetDate: string) => {
-      const seq = ++reqSeq.current;
-      setLoadingDay(true);
-      try {
-        const res = await fetch(`/api/entries?date=${encodeURIComponent(targetDate)}`);
-        if (!res.ok) throw new Error("Failed to load entries");
-        const json = await res.json();
-        if (seq !== reqSeq.current) return;
-        const list = (json.entries || []) as EntryItem[];
-        setEntries(list);
-        setStaleAt(null);
-        const sumCal = list.reduce((s, e) => s + e.calories, 0);
-        setDayCalories((prev) => ({ ...prev, [targetDate]: sumCal }));
-
-        if (targetDate === today) {
-          try {
-            localStorage.setItem(
-              OFFLINE_KEY,
-              JSON.stringify({ userId, date: targetDate, at: Date.now(), entries: list }),
-            );
-          } catch {}
-        }
-      } catch {
-        if (seq !== reqSeq.current) return;
-        try {
-          const raw = localStorage.getItem(OFFLINE_KEY);
-          if (raw) {
-            const snap = JSON.parse(raw) as {
-              userId?: string;
-              date?: string;
-              at?: number;
-              entries?: EntryItem[];
-            };
-            if (snap.userId === userId && snap.date === targetDate && Array.isArray(snap.entries)) {
-              setEntries(snap.entries);
-              setStaleAt(snap.at ?? Date.now());
-            }
-          }
-        } catch {}
-      } finally {
-        if (seq === reqSeq.current) setLoadingDay(false);
-      }
-    },
-    [today, userId],
-  );
-
-  const loadStripTotals = useCallback(async (days: string[]) => {
-    try {
-      const from = days[0];
-      const to = days[days.length - 1];
-      const res = await fetch(`/api/trends?from=${from}&to=${to}`);
-      if (!res.ok) return;
-      const json = await res.json();
-      const map: Record<string, number> = {};
-      for (const n of json.nutrition || []) {
-        map[n.date] = n.calories;
-      }
-      setDayCalories((prev) => ({ ...prev, ...map }));
-    } catch {}
-  }, []);
-
-  useEffect(() => {
-    loadAccountData();
-  }, [loadAccountData]);
-
-  useEffect(() => {
-    loadDay(date);
-  }, [date, loadDay]);
-
-  useEffect(() => {
-    loadStripTotals(weekDays);
-  }, [weekDays, loadStripTotals]);
-
-  useEffect(() => {
-    const onFocus = () => {
-      const nowToday = todayStr();
-      if (nowToday !== today) setToday(nowToday);
-      loadDay(date);
-    };
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("online", onFocus);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("online", onFocus);
-    };
-  }, [date, today, loadDay]);
-
-  const selectDate = useCallback(
-    (next: string) => {
-      const clamped = next > today ? today : next;
-      setDate(clamped);
-      router.replace(clamped === today ? "/" : `/?d=${clamped}`, undefined, { shallow: true });
-    },
-    [today, router],
-  );
-
-  // Global keyboard shortcuts
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (document.querySelector('[aria-modal="true"]')) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        selectDate(shiftDate(date, -1));
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        if (date < today) selectDate(shiftDate(date, 1));
-      } else if (e.key.toLowerCase() === "t") {
-        selectDate(today);
-      } else if (e.key.toLowerCase() === "n" || e.key === "/") {
-        e.preventDefault();
-        setShowAdd((v) => !v);
-      } else if (e.key === "1") {
-        router.push("/");
-      } else if (e.key === "2") {
-        router.push("/workout");
-      } else if (e.key === "3") {
-        router.push("/settings");
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [date, today, selectDate, router]);
-
-  const totals = useMemo(() => {
-    return entries.reduce(
-      (acc, e) => ({
-        calories: acc.calories + e.calories,
-        protein: Math.round((acc.protein + e.protein) * 10) / 10,
-        carbs: Math.round((acc.carbs + e.carbs) * 10) / 10,
-        fat: Math.round((acc.fat + e.fat) * 10) / 10,
-        fiber: Math.round((acc.fiber + e.fiber) * 10) / 10,
-        sugar: Math.round((acc.sugar + e.sugar) * 10) / 10,
-        sodium: Math.round(acc.sodium + e.sodium),
-      }),
-      { calories: 0, protein: 0, carbs: 0, fat: 0, fiber: 0, sugar: 0, sodium: 0 },
-    );
-  }, [entries]);
-
-  const byMeal = useMemo(() => {
-    const map: Record<MealType, EntryItem[]> = {
-      breakfast: [],
-      lunch: [],
-      dinner: [],
-      snack: [],
-    };
-    const sorted = [...entries].sort(
-      (a, b) => Date.parse(a.consumedAt) - Date.parse(b.consumedAt),
-    );
-    for (const e of sorted) {
-      (map[e.mealType] || map.snack).push(e);
-    }
-    return map;
-  }, [entries]);
-
-  const logQuickFood = async (
-    item: {
-      name: string;
-      macros: Macros;
-      productId?: string | null;
-      quantity?: number | null;
-      quantityUnit?: QuantityUnit | null;
-    },
-    targetMeal: MealType,
-  ) => {
-    const res = await fetch("/api/entries", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: item.name,
-        mealType: targetMeal,
-        ...item.macros,
-        ...(item.productId ? { productId: item.productId } : {}),
-        ...(item.quantity ? { quantity: item.quantity, quantityUnit: item.quantityUnit ?? "g" } : {}),
-        consumedAt: consumedAtFor(date),
-      }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      enqueueSnackbar(json.error || "Failed to log item", { variant: "error" });
-      return;
-    }
-    const id = json.entry?.id as string | undefined;
-    setPendingQuick(null);
-    loadDay(date);
-    loadAccountData();
-    enqueueSnackbar(`Logged ${item.name} (${item.macros.calories} kcal)`, {
-      variant: "success",
-      action: id
-        ? (key) => (
-            <button
-              type="button"
-              onClick={async () => {
-                closeSnackbar(key);
-                await fetch(`/api/entries/${id}`, { method: "DELETE" });
-                loadDay(date);
-              }}
-              className="text-xs font-semibold uppercase underline ml-2 cursor-pointer"
-            >
-              Undo
-            </button>
-          )
-        : undefined,
-    });
-  };
-
-  const handleQuickTap = (item: {
-    name: string;
-    macros: Macros;
-    productId?: string | null;
-    quantity?: number | null;
-    quantityUnit?: QuantityUnit | null;
-  }) => {
-    if (date === today) {
-      logQuickFood(item, meal);
-    } else {
-      setPendingQuick(item);
-    }
-  };
-
-  const handleDeleteEntry = async (entry: EntryItem) => {
-    const res = await fetch(`/api/entries/${entry.id}`, { method: "DELETE" });
-    if (!res.ok) {
-      enqueueSnackbar("Failed to delete entry", { variant: "error" });
-      return;
-    }
-    setConfirmDeleteId(null);
-    loadDay(date);
-    enqueueSnackbar(`Deleted "${entry.name}"`, {
-      variant: "info",
-      action: (key) => (
-        <button
-          type="button"
-          onClick={async () => {
-            closeSnackbar(key);
-            await fetch("/api/entries", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                name: entry.name,
-                calories: entry.calories,
-                protein: entry.protein,
-                carbs: entry.carbs,
-                fat: entry.fat,
-                fiber: entry.fiber,
-                sugar: entry.sugar,
-                sodium: entry.sodium,
-                mealType: entry.mealType,
-                productId: entry.productId,
-                quantity: entry.quantity,
-                quantityUnit: entry.quantityUnit,
-                source: entry.source === "mcp" ? "mcp" : "ui",
-                consumedAt: entry.consumedAt,
-              }),
-            });
-            loadDay(date);
-          }}
-          className="text-xs font-semibold uppercase underline ml-2 cursor-pointer"
-        >
-          Undo
-        </button>
-      ),
-    });
-  };
-
-  const openEditModal = (entry: EntryItem) => {
-    setEditingEntry(entry);
-    setEditName(entry.name);
-    setEditMeal(entry.mealType);
-    setEditQty(entry.quantity != null ? String(entry.quantity) : "");
-    setEditUnit(entry.quantityUnit ?? "g");
-    setEditCal(String(entry.calories));
-    setEditPro(String(entry.protein));
-    setEditCarb(String(entry.carbs));
-    setEditFat(String(entry.fat));
-  };
-
-  const handleQtyChange = (val: string) => {
-    setEditQty(val);
-    if (!editingEntry || editingEntry.quantity == null) return;
-    const q = parseFloat(val);
-    if (!Number.isFinite(q) || q <= 0) return;
-    const scaled = resizePortion(editingEntry, q, editUnit);
-    if (scaled) {
-      setEditCal(String(scaled.calories));
-      setEditPro(String(scaled.protein));
-      setEditCarb(String(scaled.carbs));
-      setEditFat(String(scaled.fat));
-    }
-  };
-
-  const handleSaveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingEntry) return;
-    const q = parseFloat(editQty);
-    const body: Record<string, unknown> = {
-      name: editName.trim(),
-      mealType: editMeal,
-      calories: Math.max(0, Math.round(Number(editCal) || 0)),
-      protein: Math.max(0, Number(editPro) || 0),
-      carbs: Math.max(0, Number(editCarb) || 0),
-      fat: Math.max(0, Number(editFat) || 0),
-    };
-    if (editingEntry.quantity != null && Number.isFinite(q) && q > 0) {
-      body.quantity = q;
-      body.quantityUnit = editUnit;
-    }
-
-    const res = await fetch(`/api/entries/${editingEntry.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      enqueueSnackbar("Failed to update entry", { variant: "error" });
-      return;
-    }
-    setEditingEntry(null);
-    loadDay(date);
-    enqueueSnackbar("Entry updated", { variant: "success" });
-  };
-
-  const handleCopyYesterday = async () => {
-    const yesterday = shiftDate(date, -1);
-    const res = await fetch("/api/entries/copy", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ from: yesterday, to: date }),
-    });
-    const json = await res.json();
-    if (res.ok) {
-      enqueueSnackbar(`Copied ${json.copied} entries from ${yesterday}`, { variant: "success" });
-      loadDay(date);
-    } else {
-      enqueueSnackbar(json.error || "Could not copy entries", { variant: "error" });
-    }
-  };
-
-  const dayWeight = useMemo(
-    () =>
-      [...weightLogs]
-        .reverse()
-        .find((w) => localDateInTz(w.loggedAt, goals.timezone) === date),
-    [weightLogs, date, goals.timezone],
-  );
-
-  const handleSaveWeight = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const val = parseFloat(weightInput);
-    if (!Number.isFinite(val) || val <= 0) {
-      enqueueSnackbar("Enter a valid weight", { variant: "warning" });
-      return;
-    }
-    setSavingWeight(true);
-    try {
-      const res = await fetch("/api/weight", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          weight: val,
-          unit: goals.weightUnit,
-          loggedAt: consumedAtFor(date),
-        }),
-      });
-      if (!res.ok) throw new Error();
-      setWeightInput("");
-      loadAccountData();
-      enqueueSnackbar(`Logged ${val} ${goals.weightUnit}`, { variant: "success" });
-    } catch {
-      enqueueSnackbar("Failed to log weight", { variant: "error" });
-    } finally {
-      setSavingWeight(false);
-    }
-  };
-
-  const handleDeleteWeight = async (id: string) => {
-    const res = await fetch(`/api/weight/${id}`, { method: "DELETE" });
-    if (res.ok) {
-      loadAccountData();
-      enqueueSnackbar("Removed weight entry", { variant: "info" });
-    }
-  };
-
-  const calGoal = goals.dailyCalories;
-  const calDiff = calGoal != null ? calGoal - totals.calories : null;
-  const qLower = quickFilter.trim().toLowerCase();
-  const filteredFavs = favorites.filter((f) => !qLower || f.name.toLowerCase().includes(qLower));
-  const filteredRec = recent
-    .filter((r) => !qLower || r.name.toLowerCase().includes(qLower))
-    .slice(0, 12);
-
+function isCalendarDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
   return (
-    <>
-      <Head>
-        <title>rationd</title>
-      </Head>
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+}
 
-      <main className="mx-auto max-w-2xl px-3 pb-32 pt-3 space-y-2.5">
-        {/* 7-day strip */}
-        <div className="panel p-1.5 grid grid-cols-7 gap-1">
-          {weekDays.map((d) => {
-            const isSelected = d === date;
-            const cals = dayCalories[d] ?? 0;
-            const frac = calGoal && calGoal > 0 ? Math.min(1, cals / calGoal) : cals > 0 ? 1 : 0;
-            const over = Boolean(calGoal && calGoal > 0 && cals > calGoal);
-            const dayNum = d.slice(8);
-            const weekday = new Date(`${d}T00:00:00`).toLocaleDateString(undefined, {
-              weekday: "narrow",
+export default function Page() {
+  return (
+    <ToastProvider>
+      <Dashboard />
+    </ToastProvider>
+  );
+}
+
+function Dashboard() {
+  const router = useRouter();
+  const routerRef = useRef(router);
+  useIsomorphicLayoutEffect(() => {
+    routerRef.current = router;
+  });
+  const toast = useToast();
+  const [ready, setReady] = useState(false);
+
+  // Tab and day live in the URL. Android back now walks the tab history instead
+  // of exiting the installed app, and the assistant can link to a specific day.
+  const tabParam = typeof router.query.tab === "string" ? router.query.tab : null;
+  const tab: Tab = tabParam === "workout" || tabParam === "settings" ? tabParam : "food";
+  const dParam = typeof router.query.d === "string" ? router.query.d : null;
+  const currentDay = todayStr();
+  // A day navigator that cannot show its selected day is worse than no
+  // navigator. The native date field already prevents future choices; this
+  // guards links, bookmarks, and hand-edited URLs as well.
+  const date = dParam && isCalendarDate(dParam) && dParam <= currentDay ? dParam : currentDay;
+
+  // Tab and day are pure client state — nothing server-side depends on them
+  // on this all-client-component page. router.push/replace still triggers a
+  // full Next.js navigation (including an RSC round-trip to the server) for
+  // every keystroke of date-switching, which is what left the screen frozen
+  // on the old day before anything — even our own loading skeleton — could
+  // appear. The native History API updates the URL and stays in sync with
+  // useSearchParams() without leaving the client.
+  const writeParams = useCallback(
+    (next: { tab?: Tab; d?: string }, mode: "push" | "replace" = "push") => {
+      const p = new URLSearchParams(window.location.search);
+      if (next.tab) p.set("tab", next.tab);
+      if (next.d) p.set("d", next.d);
+      const url = `/?${p.toString()}`;
+      if (mode === "push") {
+        void routerRef.current.push(url, undefined, { shallow: true });
+      } else {
+        void routerRef.current.replace(url, undefined, { shallow: true });
+      }
+    },
+    [],
+  );
+  const goTab = useCallback((t: Tab) => writeParams({ tab: t }), [writeParams]);
+
+  useEffect(() => {
+    if (router.isReady && dParam !== null && dParam !== date) {
+      writeParams({ d: date }, "replace");
+    }
+  }, [router.isReady, dParam, date, writeParams]);
+  const [workoutRefreshKey, setWorkoutRefreshKey] = useState(0);
+  const [email, setEmail] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [urlCopied, setUrlCopied] = useState(false);
+  const [urlRevealed, setUrlRevealed] = useState(false);
+  const [origin, setOrigin] = useState("");
+  const [showWorkoutImportModal, setShowWorkoutImportModal] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [confirmingRegenerate, setConfirmingRegenerate] = useState(false);
+
+  const [entries, setEntries] = useState<FoodEntry[]>([]);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [loadedDate, setLoadedDate] = useState<string | null>(null);
+  const loadedDateRef = useRef<string | null>(null);
+  const dayCacheRef = useRef<Map<string, { entries: FoodEntry[]; summary: Summary | null }>>(
+    new Map(),
+  );
+
+  const [goals, setGoals] = useState<Goals>({ dailyCalories: null, dailyProtein: null, dailyCarbs: null, dailyFat: null, dailyFiber: null, dailySugar: null, dailySodium: null, weightUnit: "kg", timezone: "UTC", sex: null, birthYear: null, heightCm: null });
+  const [weightLogs, setWeightLogs] = useState<WeightLog[]>([]);
+  const [favorites, setFavorites] = useState<Favorite[]>([]);
+  const [recent, setRecent] = useState<RecentFood[]>([]);
+  const [trends, setTrends] = useState<Trends | null>(null);
+  const [trendsError, setTrendsError] = useState<string | null>(null);
+  const [trendRange, setTrendRange] = useState<TrendRange>(7);
+  const [trendsOverride, setTrendsOverride] = useState<boolean | null>(null);
+  const trendsOpen = trendsOverride ?? tabParam === "trends";
+
+  // Per-day calorie totals behind the week strip, accumulated from every window
+  // that has been read. They used to be lifted out of whatever Trends happened
+  // to hold, so the moment you navigated past that window the strip stopped
+  // reporting — on exactly the days you had gone back to look at.
+  const [dayTotals, setDayTotals] = useState<Map<string, { calories: number; count: number }>>(
+    () => new Map(),
+  );
+
+  // The copy tray. Device state, not a record - see lib/copied.ts.
+  const [copied, setCopied] = useState<CopiedItem[]>([]);
+  // A clock is useful for today, but it is not evidence of what someone ate on
+  // a previous day. Keep confirmed choices by date so a historical log begins
+  // with an intentional meal rather than inheriting the current hour.
+  const [mealsByDate, setMealsByDate] = useState<Partial<Record<string, Meal>>>({});
+  const meal = mealsByDate[date] ?? mealForNow();
+  const mealConfirmed = date === currentDay || mealsByDate[date] !== undefined;
+  const setMeal = useCallback((next: Meal) => {
+    setMealsByDate((previous) => (
+      previous[date] === next ? previous : { ...previous, [date]: next }
+    ));
+  }, [date]);
+  const [showAdd, setShowAdd] = useState(false);
+  const [exporting, setExporting] = useState<"json" | "csv" | "vault" | null>(null);
+  const [lastLoaded, setLastLoaded] = useState<number | null>(null);
+  const lastLoadedRef = useRef<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Set to the moment a displayed reading was taken, whenever what is on screen
+  // came from the device rather than the server. Null means the screen is live.
+  const [staleSince, setStaleSince] = useState<number | null>(null);
+  // Set when a day could not be read at all — distinct from a day that is
+  // genuinely empty, which the entries list would otherwise claim it was.
+  const [dayError, setDayError] = useState<string | null>(null);
+  const todayRef = useRef(todayStr());
+  const [userId, setUserId] = useState("");
+  const userIdRef = useRef<string | null>(null);
+  const stripGenRef = useRef(0);
+  const urlCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [trendsReloadSeq, setTrendsReloadSeq] = useState(0);
+  const trendsLoadedRef = useRef(false);
+  useEffect(() => {
+    trendsLoadedRef.current = trends !== null;
+  }, [trends]);
+  // The bootstrap effect runs once and must not re-run when the day changes, so
+  // it reads the current day through a ref rather than closing over it.
+  const dateRef = useRef(date);
+  useIsomorphicLayoutEffect(() => {
+    dateRef.current = date;
+  }, [date]);
+  const dayReadsRef = useRef<ReturnType<typeof createLatestRequest> | null>(null);
+  const getDayReads = useCallback(() => {
+    if (!dayReadsRef.current) {
+      dayReadsRef.current = createLatestRequest(() => dateRef.current);
+    }
+    return dayReadsRef.current;
+  }, []);
+  useEffect(
+    () => () => {
+      dayReadsRef.current?.invalidate();
+      if (urlCopiedTimerRef.current) clearTimeout(urlCopiedTimerRef.current);
+    },
+    [],
+  );
+
+  const refreshQuickAdd = useCallback(async () => {
+    try {
+      const { favorites: favs, recent: rec } = await api.listFavorites();
+      setFavorites(favs);
+      setRecent(rec);
+    } catch {
+      // A new entry remains valid even if the convenience rail cannot refresh.
+    }
+  }, []);
+
+  // Everything a snapshot needs beyond the day itself, held in a ref so that
+  // writing one does not change `loadDay`'s identity — which would re-run the
+  // day-loading effect every time a favorite changed.
+  const auxRef = useRef({ email, goals, favorites, recent, weightLogs });
+  useEffect(() => {
+    auxRef.current = { email, goals, favorites, recent, weightLogs };
+  }, [email, goals, favorites, recent, weightLogs]);
+  useEffect(() => {
+    lastLoadedRef.current = lastLoaded;
+  }, [lastLoaded]);
+
+  const setDaySnapshot = useCallback(
+    (d: string, dayEntries: FoodEntry[], sum: Summary | null) => {
+      const userId = userIdRef.current;
+      // One slot, and it holds today. Letting a glance at last Tuesday overwrite
+      // it would mean the next offline launch could not show the current day,
+      // which is the only thing the offline launch is for.
+      if (!userId || d !== todayStr()) return;
+      dayCacheRef.current.set(d, { entries: dayEntries, summary: sum });
+      const aux = auxRef.current;
+      writeSnapshot({
+        userId,
+        email: aux.email,
+        date: d,
+        at: Date.now(),
+        entries: dayEntries,
+        summary: sum,
+        goals: aux.goals,
+        favorites: aux.favorites,
+        recent: aux.recent,
+        weightLogs: aux.weightLogs,
+      });
+    },
+    [],
+  );
+
+  // A day's totals belong to the strip as much as to the readout, so both are
+  // written from one place - otherwise logging on a past day moves the figure
+  // above and leaves that day's bar reporting the total it had on load.
+  const applySummary = useCallback((d: string, sum: Summary | null) => {
+    setSummary(sum);
+    if (sum) {
+      setDayTotals((prev) =>
+        new Map(prev).set(d, { calories: sum.total.calories, count: sum.total.count }),
+      );
+    }
+  }, []);
+
+  const setDate = useCallback(
+    (d: string) => {
+      const cached = dayCacheRef.current.get(d);
+      if (cached) {
+        setEntries(cached.entries);
+        applySummary(d, cached.summary);
+        loadedDateRef.current = d;
+        setLoadedDate(d);
+        setDayError(null);
+      }
+      writeParams({ d });
+    },
+    [writeParams, applySummary],
+  );
+
+  const loadDay = useCallback(async (d: string) => {
+    const cached = dayCacheRef.current.get(d);
+    if (cached && loadedDateRef.current !== d) {
+      setEntries(cached.entries);
+      applySummary(d, cached.summary);
+      loadedDateRef.current = d;
+      setLoadedDate(d);
+      setDayError(null);
+    }
+    await getDayReads().run(d,
+      () => Promise.all([api.listEntries(d), api.summary(d)]),
+      ([{ entries: rows }, sum]) => {
+        dayCacheRef.current.set(d, { entries: rows, summary: sum });
+        setEntries(rows);
+        applySummary(d, sum);
+        loadedDateRef.current = d;
+        setLoadedDate(d);
+        lastLoadedRef.current = Date.now();
+        setLastLoaded(lastLoadedRef.current);
+        setStaleSince(null);
+        setDayError(null);
+        setDaySnapshot(d, rows, sum);
+      },
+      (error) => {
+        // A same-day refresh failure preserves the reading and labels it stale.
+        if (loadedDateRef.current === d && lastLoadedRef.current !== null) {
+          setStaleSince(lastLoadedRef.current);
+          return;
+        }
+        const snap = readSnapshot();
+        if (snap && snap.date === d && snap.userId === userIdRef.current) {
+          setEntries(snap.entries);
+          applySummary(d, snap.summary);
+          lastLoadedRef.current = snap.at;
+          setLastLoaded(snap.at);
+          setStaleSince(snap.at);
+          setDayError(null);
+        } else {
+          setEntries([]);
+          setSummary(null);
+          lastLoadedRef.current = null;
+          setLastLoaded(null);
+          setStaleSince(null);
+          setDayError(error instanceof Error ? error.message : "Could not load this day");
+        }
+        loadedDateRef.current = d;
+        setLoadedDate(d);
+      },
+    );
+  }, [getDayReads, applySummary, setDaySnapshot]);
+
+  const mergeDayTotals = useCallback(
+    (rows: { date: string; calories: number; count: number }[]) => {
+      setDayTotals((prev) => {
+        const next = new Map(prev);
+        for (const r of rows) next.set(r.date, { calories: r.calories, count: r.count });
+        return next;
+      });
+    },
+    [],
+  );
+
+  /** The seven days the strip is currently showing, whenever they change. */
+  const loadStrip = useCallback(
+    async (end: string) => {
+      const gen = ++stripGenRef.current;
+      const activeUser = userIdRef.current;
+      const { nutrition } = await api.dayTotals(shiftDate(end, -6), end);
+      if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
+      mergeDayTotals(nutrition);
+
+      // In the background, prefetch entries for the visible week strip days
+      // so clicks across the visible week hydrate from cache immediately.
+      const days = weekEnding(end);
+      for (const d of days) {
+        if (!dayCacheRef.current.has(d)) {
+          api.listEntries(d).then(({ entries: rows }) => {
+            if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
+            api.summary(d).then((sum) => {
+              if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
+              dayCacheRef.current.set(d, { entries: rows, summary: sum });
+            }).catch(() => {});
+          }).catch(() => {});
+        }
+      }
+    },
+    [mergeDayTotals],
+  );
+
+  const retryTrends = useCallback(() => {
+    setTrendsReloadSeq((n) => n + 1);
+  }, []);
+
+  const toggleTrends = useCallback(() => {
+    setTrendsOverride((prev) => !(prev ?? tabParam === "trends"));
+  }, [tabParam]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [{ user }, { goals: g }, { logs }, { favorites: favs, recent: rec }, { apiKey: key }] =
+          await Promise.all([api.me(), api.getGoals(), api.listWeight(), api.listFavorites(), api.getApiKey()]);
+        if (cancelled) return;
+        userIdRef.current = user.id;
+        setUserId(user.id);
+        // A phone gets handed around. Anything stored for a different account
+        // goes before this session can render a byte of it.
+        clearSnapshotUnless(user.id);
+        clearTrayUnless(user.id);
+        clearFoodDraftsUnless(user.id);
+        clearWorkoutSessionCache();
+        clearWorkoutDraftsUnless(user.id);
+        setCopied(readTray(user.id));
+        setEmail(user.email);
+        setGoals(g);
+        setWeightLogs(logs);
+        setFavorites(favs);
+        setRecent(rec);
+        setApiKey(key);
+        setOrigin(window.location.origin);
+        setReady(true);
+
+        const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (browserTz && browserTz !== g.timezone) {
+          api.saveGoals({ timezone: browserTz }).then(({ goals: u }) => {
+            if (!cancelled) setGoals(u);
+          }).catch(() => {});
+        }
+      } catch (e) {
+        if (cancelled) return;
+        // Only an auth failure means "log in again". A transient network error
+        // previously produced a login screen, implying data loss that had not
+        // happened — and the login would have failed too.
+        const status = (e as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) {
+          clearSnapshot();
+          clearTray();
+          clearFoodDrafts();
+          clearWorkoutSessionCache();
+          clearAllWorkoutDrafts();
+          void routerRef.current.replace("/login");
+          return;
+        }
+
+        // Offline. The installed app used to stop here at a dead end; show the
+        // last reading this device took instead, stamped with when it was taken
+        // and never presented as current.
+        const snap = readSnapshot();
+        if (snap) {
+          userIdRef.current = snap.userId;
+          setUserId(snap.userId);
+          clearFoodDraftsUnless(snap.userId);
+          clearWorkoutSessionCache();
+          clearWorkoutDraftsUnless(snap.userId);
+          setEmail(snap.email);
+          setGoals(snap.goals);
+          setFavorites(snap.favorites);
+          setRecent(snap.recent);
+          setWeightLogs(snap.weightLogs ?? []);
+          setCopied(readTray(snap.userId));
+          // Only if it is the day being asked for. Painting yesterday's figures
+          // under today's heading for one frame is exactly the lie this whole
+          // path exists to avoid.
+          if (snap.date === dateRef.current) {
+            setEntries(snap.entries);
+            loadedDateRef.current = snap.date;
+            setLoadedDate(snap.date);
+            applySummary(snap.date, snap.summary);
+            setLastLoaded(snap.at);
+            setStaleSince(snap.at);
+          }
+          setOrigin(window.location.origin);
+          setReady(true);
+        } else {
+          setLoadError(e instanceof Error ? e.message : "Could not reach the server");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applySummary]);
+
+  useEffect(() => {
+    if (!ready || tab !== "food") return;
+    void loadDay(date);
+  }, [ready, tab, date, loadDay]);
+
+  // The strip reads its own window. Seven days is a small query, and it is the
+  // only thing that makes the bars true for a day reached by navigating back.
+  const stripEnd = stripEnding(date, todayStr());
+  useEffect(() => {
+    if (ready && tab === "food") loadStrip(stripEnd).catch(() => {});
+  }, [ready, tab, stripEnd, loadStrip]);
+
+  useEffect(() => {
+    if (!ready || (!trendsOpen && tabParam !== "trends" && trendsReloadSeq === 0)) return;
+    let cancelled = false;
+    api
+      .getTrends(trendRange)
+      .then((t) => {
+        if (cancelled) return;
+        setTrends(t);
+        mergeDayTotals(t.nutrition);
+        setTrendsError(null);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setTrendsError(e instanceof Error ? e.message : "Could not load trends");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, trendsOpen, tabParam, trendRange, trendsReloadSeq, mergeDayTotals]);
+
+  // An installed PWA is not remounted when it comes back from the background, so
+  // without this the screen keeps showing whatever it loaded hours ago — including
+  // a day that an AI assistant has since written to. Revalidate whenever we become visible,
+  // and roll the date forward if we slept through midnight while sitting on today.
+  const revalidate = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      if (tab === "food") {
+        const now = todayStr();
+        const wasOnToday = date === todayRef.current;
+        todayRef.current = now;
+        const activeDate = wasOnToday && date !== now ? now : date;
+
+        if (wasOnToday && date !== now) {
+          // Automatic, so replace rather than push — a midnight roll should not
+          // become a back-button step.
+          writeParams({ d: now }, "replace");
+        } else {
+          await loadDay(date);
+        }
+
+        const [{ favorites: favs, recent: rec }, { goals: g }, { logs }] = await Promise.all([
+          api.listFavorites(),
+          api.getGoals(),
+          api.listWeight(),
+        ]);
+        setFavorites(favs);
+        setRecent(rec);
+        setGoals(g);
+        setWeightLogs(logs);
+        loadStrip(stripEnding(activeDate, now)).catch(() => {});
+        if (trendsOpen || trendsLoadedRef.current) {
+          api
+            .getTrends(trendRange)
+            .then((t) => {
+              setTrends(t);
+              mergeDayTotals(t.nutrition);
+              setTrendsError(null);
+            })
+            .catch((e) => {
+              setTrendsError(e instanceof Error ? e.message : "Could not load trends");
             });
-            return (
-              <button
-                key={d}
-                type="button"
-                onClick={() => selectDate(d)}
-                className={`cell-btn flex flex-col items-center gap-1 rounded px-1 py-1.5 text-center transition-colors cursor-pointer ${
-                  isSelected ? "bg-panel-2 border border-ink" : "hover:bg-panel-2"
-                }`}
-              >
-                <span className="text-2xs text-ink-faint uppercase">{weekday}</span>
-                <span className={`num text-xs ${isSelected ? "font-bold text-ink" : "text-ink-dim"}`}>
-                  {dayNum}
-                </span>
-                <div className="w-full h-1 rounded-sm overflow-hidden" style={{ background: "var(--line-soft)" }}>
-                  <MeterFill fraction={frac} over={over} />
-                </div>
-              </button>
-            );
-          })}
-        </div>
+        }
+      } else if (tab === "workout") {
+        const { goals: g } = await api.getGoals();
+        setGoals(g);
+      } else {
+        const [{ goals: g }, { logs }, { apiKey: key }] = await Promise.all([
+          api.getGoals(),
+          api.listWeight(),
+          api.getApiKey(),
+        ]);
+        setGoals(g);
+        setWeightLogs(logs);
+        setApiKey(key);
+      }
+    } catch {
+      // A failed background refresh must not replace the data already on screen.
+    } finally {
+      setRefreshing(false);
+    }
+  }, [tab, date, loadDay, loadStrip, mergeDayTotals, trendRange, trendsOpen, writeParams]);
 
-        {/* Date header bar */}
-        <div className="flex items-center justify-between gap-2 px-0.5">
-          <div className="flex items-center gap-2">
-            <h1 className="text-sm font-semibold">{prettyDate(date)}</h1>
-            {date !== today && (
-              <button
-                type="button"
-                onClick={() => selectDate(today)}
-                className="btn btn-ghost text-2xs px-2 py-0.5"
-              >
-                Today
-              </button>
-            )}
-          </div>
-          <input
-            type="date"
-            value={date}
-            max={today}
-            onChange={(e) => e.target.value && selectDate(e.target.value)}
-            aria-label="Pick date"
-            className="field num text-xs"
-          />
-        </div>
+  useEffect(() => {
+    if (!ready) return;
+    function onWake() {
+      if (document.visibilityState === "visible") revalidate();
+    }
+    function onOnline() {
+      revalidate();
+    }
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    // The network coming back is the one event that makes a stale screen
+    // fixable without the user doing anything.
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [ready, revalidate]);
 
-        {staleAt !== null && (
-          <div className="panel bg-panel-2 p-2.5 flex items-center justify-between text-xs text-warn">
-            <span>Offline — showing cached data from {formatTime(staleAt)}</span>
-            <button type="button" onClick={() => loadDay(date)} className="btn btn-ghost text-2xs">
-              Retry
-            </button>
-          </div>
-        )}
+  /** An entry as the tray stores it, so one row and a whole meal agree. */
+  function asCopy(e: FoodEntry) {
+    return {
+      name: e.name,
+      calories: e.calories,
+      protein: e.protein,
+      carbs: e.carbs,
+      fat: e.fat,
+      fiber: e.fiber,
+      sugar: e.sugar,
+      sodium: e.sodium,
+      mealType: e.mealType,
+      productId: e.productId ?? null,
+      quantity: e.quantity ?? null,
+      quantityUnit: e.quantityUnit ?? null,
+      fromDate: date,
+    };
+  }
 
-        {/* Log food panel */}
-        <section className="panel">
-          <div className="flex items-center justify-between px-3 py-2 border-b border-line-soft">
-            <button
-              type="button"
-              onClick={() => setShowAdd((v) => !v)}
-              className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider cursor-pointer"
-            >
-              <span className="num text-accent">{showAdd ? "−" : "+"}</span>
-              <span>Log food</span>
-            </button>
-            <select
-              value={meal}
-              onChange={(e) => setMeal(e.target.value as MealType)}
-              aria-label="Active meal"
-              className="field text-xs py-1"
-            >
-              {MEALS.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
+  // Copying writes nothing to the log. It opens Add food with the row loaded,
+  // where the amount can be changed before anything is recorded — because
+  // eating the same thing twice rarely means eating the same amount of it.
+  function copyEntry(e: FoodEntry) {
+    const userId = userIdRef.current;
+    if (!userId) return;
+    setCopied(addToTray(userId, asCopy(e)));
+    setShowAdd(true);
+    toast(`Copied ${e.name} — set the amount in Add food`, "info");
+  }
 
-          <div className="p-3">
-            {showAdd ? (
-              <AddFoodModal
-                userId={userId}
-                date={date}
-                meal={meal}
-                favorites={favorites}
-                recent={recent}
-                initialQuery={quickFilter}
-                onLogged={() => {
-                  loadDay(date);
-                  loadAccountData();
-                }}
-                onFavoriteSaved={loadAccountData}
-              />
-            ) : (
-              <div className="space-y-2.5">
-                <div className="flex gap-2">
-                  <input
-                    type="search"
-                    value={quickFilter}
-                    onChange={(e) => setQuickFilter(e.target.value)}
-                    placeholder="Quick filter or search..."
-                    className="field flex-1 text-xs"
-                  />
-                  {quickFilter.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAdd(true)}
-                      className="btn btn-primary"
-                    >
-                      Search all
-                    </button>
-                  )}
-                </div>
+  function copyMeal(m: Meal, items: FoodEntry[]) {
+    const uid = userIdRef.current;
+    if (!uid || items.length === 0) return;
+    setCopied(addManyToTray(uid, items.map(asCopy)));
+    setShowAdd(true);
+    toast(`Copied ${items.length} ${m} ${items.length === 1 ? "entry" : "entries"}`, "info");
+  }
 
-                {pendingQuick && (
-                  <div className="panel bg-panel-2 p-2.5 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs">
-                      Log <strong>{pendingQuick.name}</strong> to:
-                    </span>
-                    <div className="flex flex-wrap gap-1">
-                      {MEALS.map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => logQuickFood(pendingQuick, m)}
-                          className="btn btn-ghost text-2xs px-2 py-1"
-                        >
-                          {m}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => setPendingQuick(null)}
-                        className="btn btn-ghost text-2xs px-2 py-1"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </div>
-                )}
+  async function clearMeal(m: Meal, items: FoodEntry[]) {
+    if (items.length === 0) return;
+    const doomed = [...items];
+    dayCacheRef.current.delete(date);
+    try {
+      for (const item of doomed) {
+        await api.deleteEntry(item.id);
+      }
+      await loadDay(date);
+      toast(
+        `Cleared ${m} (${doomed.length} ${doomed.length === 1 ? "entry" : "entries"})`,
+        "info",
+        {
+          label: "Undo",
+          onAct: async () => {
+            for (const item of doomed) {
+              await api.createEntry({
+                name: item.name,
+                calories: item.calories,
+                protein: item.protein,
+                carbs: item.carbs,
+                fat: item.fat,
+                fiber: item.fiber,
+                sugar: item.sugar,
+                sodium: item.sodium,
+                mealType: item.mealType,
+                consumedAt: item.consumedAt,
+                productId: item.productId,
+                quantity: item.quantity,
+                quantityUnit: item.quantityUnit,
+                // Restoring a row is not authoring one: the entry goes back
+                // with the front door that originally wrote it.
+                source: item.source,
+              });
+            }
+            await loadDay(date);
+          },
+        },
+      );
+    } catch (e) {
+      void loadDay(date);
+      toast(e instanceof Error ? e.message : "Could not clear meal", "error");
+    }
+  }
 
-                {filteredFavs.length > 0 && (
-                  <div className="flex gap-1.5 overflow-x-auto no-scrollbar scroll-fade-x pb-0.5">
-                    {filteredFavs.map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => handleQuickTap({ name: f.name, macros: f })}
-                        className="panel bg-panel-2 px-2.5 py-1.5 text-left shrink-0 hover:border-accent transition-colors cursor-pointer"
-                      >
-                        <div className="text-xs font-medium truncate max-w-[140px]">
-                          <span className="text-accent mr-1">★</span>
-                          {f.name}
-                        </div>
-                        <div className="num text-2xs text-ink-faint">{f.calories} kcal</div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+  function dropCopy(key: string) {
+    const userId = userIdRef.current;
+    if (!userId) return;
+    setCopied(removeFromTray(userId, key));
+  }
 
-                {filteredRec.length > 0 && (
-                  <div className="flex gap-1.5 overflow-x-auto no-scrollbar scroll-fade-x pb-0.5">
-                    {filteredRec.map((r) => (
-                      <button
-                        key={r.name}
-                        type="button"
-                        onClick={() =>
-                          handleQuickTap({
-                            name: r.name,
-                            macros: r,
-                            productId: r.productId,
-                            quantity: r.quantity,
-                            quantityUnit: r.quantityUnit,
-                          })
-                        }
-                        className="panel bg-panel-2 px-2.5 py-1.5 text-left shrink-0 hover:border-accent transition-colors cursor-pointer"
-                      >
-                        <div className="text-xs font-medium truncate max-w-[140px]">{r.name}</div>
-                        <div className="num text-2xs text-ink-faint">{r.calories} kcal</div>
-                      </button>
-                    ))}
-                  </div>
-                )}
+  async function removeEntry(id: string) {
+    const doomed = entries.find((e) => e.id === id);
+    dayCacheRef.current.delete(date);
+    try {
+      await api.deleteEntry(id);
+      await loadDay(date);
+      toast(
+        `Deleted ${doomed?.name ?? "entry"}`,
+        "info",
+        doomed
+          ? {
+              label: "Undo",
+              onAct: () => {
+                // Re-created rather than restored; the row returns with a new id.
+                return api
+                  .createEntry({
+                    name: doomed.name,
+                    calories: doomed.calories,
+                    protein: doomed.protein,
+                    carbs: doomed.carbs,
+                    fat: doomed.fat,
+                    fiber: doomed.fiber,
+                    sugar: doomed.sugar,
+                    sodium: doomed.sodium,
+                    mealType: doomed.mealType,
+                    consumedAt: doomed.consumedAt,
+                    productId: doomed.productId,
+                    quantity: doomed.quantity,
+                    quantityUnit: doomed.quantityUnit,
+                    source: doomed.source,
+                  })
+                  .then(() => loadDay(date));
+              },
+            }
+          : undefined,
+      );
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not delete entry", "error");
+    }
+  }
 
-                {filteredFavs.length === 0 && filteredRec.length === 0 && (
-                  <p className="text-xs text-ink-faint">
-                    Tap <strong className="text-ink">+ Log food</strong> to search, scan a barcode, or enter manually.
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
+  function updateEntry(updated: FoodEntry) {
+    if (date !== dateRef.current) return;
+    dayCacheRef.current.delete(date);
+    setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+    // Use the same guarded read as navigation, including the offline snapshot.
+    void loadDay(date);
+    void refreshQuickAdd();
+  }
 
-        {/* Telemetry panel */}
-        <section className="panel overflow-hidden">
-          <div className="gridlines p-3.5 border-b border-line-soft">
-            <div className="flex items-baseline justify-between gap-2">
-              <div>
-                <div className="text-2xs uppercase tracking-wider text-ink-faint">Calories</div>
-                <div className="num text-2xl font-bold leading-tight">
-                  {totals.calories}
-                  {calGoal != null && (
-                    <span className="text-sm font-normal text-ink-faint"> / {calGoal} kcal</span>
-                  )}
-                </div>
-              </div>
-              {calDiff !== null && (
-                <div
-                  className={`num text-xs font-semibold ${
-                    calDiff < 0 ? "text-over" : "text-ok"
-                  }`}
-                >
-                  {calDiff < 0 ? `${Math.abs(calDiff)} over` : `${calDiff} left`}
-                </div>
-              )}
-            </div>
-            {calGoal != null && calGoal > 0 && (
-              <div className="mt-2.5 h-2 w-full rounded-sm overflow-hidden" style={{ background: "var(--line-soft)" }}>
-                <MeterFill
-                  fraction={Math.min(1, totals.calories / calGoal)}
-                  over={totals.calories > calGoal}
-                />
-              </div>
-            )}
-          </div>
+  const mcpUrl = apiKey ? `${origin}/api/mcp?key=${apiKey}` : "";
+  const displayedMcpUrl = urlRevealed && mcpUrl
+    ? mcpUrl
+    : mcpUrl
+      ? `${origin}/api/mcp?key=••••••••`
+      : "…";
 
-          <div className="p-3.5 space-y-2.5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <Meter label="Protein" value={totals.protein} goal={goals.dailyProtein} unit="g" bound="min" />
-              <Meter label="Carbs" value={totals.carbs} goal={goals.dailyCarbs} unit="g" />
-              <Meter label="Fat" value={totals.fat} goal={goals.dailyFat} unit="g" />
-            </div>
+  // `<a download>` gave no signal of any kind when it failed — and it can fail
+  // for several reasons that look identical from the outside: an expired
+  // session, an installed PWA that will not start a download from a standalone
+  // window, or a server error. Fetching it means a failure has a message.
+  async function downloadExport(format: "json" | "csv" | "vault") {
+    setExporting(format);
+    try {
+      const endpoint =
+        format === "vault"
+          ? "/api/workouts/export?format=markdown"
+          : `/api/export?format=${format}`;
+      const res = await fetch(endpoint, { credentials: "same-origin" });
+      if (!res.ok) {
+        throw new Error(
+          res.status === 401 ? "Your session expired — sign in again" : `Export failed (${res.status})`,
+        );
+      }
+      const blob = await res.blob();
+      if (blob.size === 0) throw new Error("The server returned an empty file");
 
-            <button
-              type="button"
-              onClick={() => setShowMicro((v) => !v)}
-              className="text-2xs text-ink-dim hover:text-ink underline cursor-pointer"
-            >
-              {showMicro ? "Hide fiber / sugar / sodium" : "+ 3 more nutrients"}
-            </button>
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download =
+        format === "vault"
+          ? `workouts-vault-${todayStr()}.md`
+          : `diet-export-${todayStr()}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // Revoked on the next tick; revoking synchronously races the download.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`Exported ${(blob.size / 1024).toFixed(1)} kB`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Export failed", "error");
+    } finally {
+      setExporting(null);
+    }
+  }
 
-            {showMicro && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                <Meter label="Fiber" value={totals.fiber} goal={goals.dailyFiber} unit="g" bound="min" />
-                <Meter label="Sugar" value={totals.sugar} goal={goals.dailySugar} unit="g" bound="max" />
-                <Meter label="Sodium" value={totals.sodium} goal={goals.dailySodium} unit="mg" bound="max" />
-              </div>
-            )}
-          </div>
-        </section>
+  async function copyUrl() {
+    // `navigator.clipboard` is undefined on a plain-HTTP origin, which is exactly
+    // how this app gets self-hosted on a LAN. Unguarded, Copy did nothing at all
+    // and said nothing about it; the URL is selectable in the field either way.
+    try {
+      if (!navigator.clipboard) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(mcpUrl);
+      setUrlCopied(true);
+      toast("Connector URL copied");
+      if (urlCopiedTimerRef.current) clearTimeout(urlCopiedTimerRef.current);
+      urlCopiedTimerRef.current = setTimeout(() => {
+        urlCopiedTimerRef.current = null;
+        setUrlCopied(false);
+      }, 2000);
+    } catch {
+      setUrlRevealed(true);
+      toast("Could not copy — select the URL above and copy it manually", "error");
+    }
+  }
 
-        {/* Meals list */}
-        {loadingDay && entries.length === 0 ? (
-          <div className="panel p-4 text-xs text-ink-faint">Loading entries…</div>
-        ) : entries.length === 0 ? (
-          <section className="panel p-4 space-y-2">
-            <p className="text-xs text-ink-dim">Nothing logged for {prettyDate(date).toLowerCase()} yet.</p>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={() => setShowAdd(true)} className="btn btn-primary">
-                Add food
-              </button>
-              <button type="button" onClick={handleCopyYesterday} className="btn btn-ghost">
-                Copy previous day
-              </button>
-            </div>
-          </section>
-        ) : (
-          <div className="space-y-2">
-            {MEALS.map((m) => {
-              const items = byMeal[m];
-              if (items.length === 0) {
-                return (
-                  <div key={m} className="flex items-center justify-between px-1 py-0.5">
-                    <span className="text-2xs uppercase tracking-wider text-ink-faint">{m}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMeal(m);
-                        setShowAdd(true);
-                      }}
-                      className="text-2xs text-ink-dim hover:text-accent cursor-pointer"
-                    >
-                      + {m}
-                    </button>
-                  </div>
-                );
-              }
-              const mealCal = items.reduce((s, e) => s + e.calories, 0);
-              return (
-                <section key={m} className="panel overflow-hidden">
-                  <div className="flex items-center justify-between px-3 py-2 bg-panel-2 border-b border-line-soft">
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-xs font-semibold uppercase tracking-wider">{m}</span>
-                      <span className="num text-xs text-ink-dim">{mealCal} kcal</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          addToTray(userId, items);
-                          enqueueSnackbar(`Copied ${m} (${items.length}) to tray`, { variant: "info" });
-                        }}
-                        className="text-2xs text-ink-dim hover:text-ink cursor-pointer"
-                      >
-                        Copy meal
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMeal(m);
-                          setShowAdd(true);
-                        }}
-                        className="text-2xs text-accent hover:underline cursor-pointer"
-                      >
-                        + Add
-                      </button>
-                    </div>
-                  </div>
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
 
-                  <ul className="divide-y divide-line-soft">
-                    {items.map((e) => (
-                      <li key={e.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(e)}
-                          className="flex-1 min-w-0 text-left cursor-pointer"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-medium truncate">{e.name}</span>
-                            {e.source === "mcp" && (
-                              <span className="text-2xs px-1 rounded border border-line text-ink-faint">
-                                assistant
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-2xs text-ink-faint num">
-                            {e.quantity != null && e.quantityUnit
-                              ? `${formatQuantity(e.quantity, e.quantityUnit)} · `
-                              : ""}
-                            P {e.protein}g · C {e.carbs}g · F {e.fat}g · {formatTime(e.consumedAt)}
-                          </div>
-                        </button>
+      if ((e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "t" || e.key === "T") && (tab === "food" || tab === "workout")) {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          setDate(shiftDate(date, -1));
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          if (date < todayStr()) {
+            setDate(shiftDate(date, 1));
+          }
+        } else {
+          e.preventDefault();
+          setDate(todayStr());
+        }
+      } else if (e.key === "n" || e.key === "N" || e.key === "/") {
+        e.preventDefault();
+        if (tab !== "food") {
+          goTab("food");
+        }
+        setShowAdd((prev) => !prev);
+      } else if (e.key === "1") {
+        e.preventDefault();
+        goTab("food");
+      } else if (e.key === "2") {
+        e.preventDefault();
+        goTab("workout");
+      } else if (e.key === "3") {
+        e.preventDefault();
+        goTab("settings");
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((s) => !s);
+      }
+    }
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="num text-xs font-semibold">{e.calories}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              addToTray(userId, [e]);
-                              enqueueSnackbar(`Copied "${e.name}" to tray`, { variant: "info" });
-                            }}
-                            title="Copy to tray"
-                            className="text-2xs text-ink-faint hover:text-ink px-1.5 py-1 cursor-pointer"
-                          >
-                            ⧉
-                          </button>
-                          {confirmDeleteId === e.id ? (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteEntry(e)}
-                              onBlur={() => setConfirmDeleteId(null)}
-                              className="text-2xs text-over font-semibold px-1.5 py-1 cursor-pointer"
-                            >
-                              sure?
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(e.id)}
-                              aria-label={`Delete ${e.name}`}
-                              className="text-2xs text-ink-faint hover:text-over px-1.5 py-1 cursor-pointer"
-                            >
-                              ✕
-                            </button>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              );
-            })}
-          </div>
-        )}
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [date, tab, setDate, goTab]);
 
-        {/* Weight Card */}
-        <section className="panel p-3.5 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="text-2xs uppercase tracking-wider text-ink-faint">Body weight</div>
-              {dayWeight ? (
-                <div className="num text-sm font-semibold">
-                  {dayWeight.weight} {goals.weightUnit}
-                </div>
-              ) : (
-                <div className="text-xs text-ink-faint">No reading on {prettyDate(date).toLowerCase()}</div>
-              )}
-            </div>
-            {weightLogs.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setWeightTrendOpen((v) => !v)}
-                className="btn btn-ghost text-2xs px-2 py-1"
-              >
-                {weightTrendOpen ? "Hide trend" : `Trend (${weightLogs.length})`}
-              </button>
-            )}
-          </div>
+  async function regenerateKey() {
+    setConfirmingRegenerate(false);
+    try {
+      const { apiKey: newKey } = await api.regenerateApiKey();
+      setApiKey(newKey);
+      toast("New key generated", "info");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not regenerate the key", "error");
+    }
+  }
 
-          <form onSubmit={handleSaveWeight} className="flex gap-2">
-            <input
-              type="number"
-              step="0.05"
-              value={weightInput}
-              onChange={(e) => setWeightInput(e.target.value)}
-              placeholder={
-                dayWeight
-                  ? `Update (${dayWeight.weight} ${goals.weightUnit})`
-                  : `Log weight (${goals.weightUnit})`
-              }
-              className="field num flex-1"
-            />
-            <button type="submit" disabled={savingWeight} className="btn btn-primary">
-              {savingWeight ? "Saving…" : "Log"}
-            </button>
-          </form>
+  async function logout() {
+    // Before the request, so a failed logout still leaves nothing readable on
+    // the device.
+    dayReadsRef.current?.invalidate();
+    userIdRef.current = null;
+    setUserId("");
+    clearSnapshot();
+    clearTray();
+    clearFoodDrafts();
+    clearWorkoutSessionCache();
+    clearAllWorkoutDrafts();
+    dayCacheRef.current.clear();
+    try {
+      await api.logout();
+    } catch {
+      // The cookie may already be gone, or the network may be down. Either way
+      // the user asked to leave, so leave — /login re-checks the session.
+    }
+    void routerRef.current.replace("/login");
+  }
 
-          {weightTrendOpen && weightLogs.length > 0 && (
-            <div className="pt-2 border-t border-line-soft space-y-2">
-              <LineChart
-                data={weightLogs.map((w) => ({
-                  label: localDateInTz(w.loggedAt, goals.timezone),
-                  value: w.weight,
-                }))}
-                height={72}
-              />
-              <ul className="max-h-32 overflow-y-auto divide-y divide-line-soft text-xs">
-                {[...weightLogs].reverse().slice(0, 15).map((w) => (
-                  <li key={w.id} className="flex items-center justify-between py-1">
-                    <span className="num text-ink-dim">
-                      {localDateInTz(w.loggedAt, goals.timezone)} ·{" "}
-                      <strong className="text-ink">
-                        {w.weight} {goals.weightUnit}
-                      </strong>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteWeight(w.id)}
-                      className="text-2xs text-ink-faint hover:text-over px-1.5 cursor-pointer"
-                    >
-                      Remove
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </section>
-
-        {/* Trends Accordion */}
-        <section className="panel">
+  if (!ready && loadError) {
+    return (
+      <main className="flex min-h-safe items-center justify-center p-3">
+        <div className="panel w-full max-w-sm p-3 text-center">
+          <p className="text-2xs font-semibold uppercase tracking-wider text-ink-dim">
+            Cannot reach the server
+          </p>
+          <p className="mt-1 text-xs text-ink-faint">{loadError}</p>
           <button
             type="button"
-            onClick={() => setTrendsOpen((v) => !v)}
-            className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-semibold uppercase tracking-wider cursor-pointer"
+            onClick={() => window.location.reload()}
+            className="btn btn-primary mt-3 w-full"
           >
-            <span>Trends & Analysis</span>
-            <span className="num text-accent">{trendsOpen ? "−" : "+"}</span>
+            Retry
           </button>
-          {trendsOpen && (
-            <div className="p-3.5 pt-2 border-t border-line-soft">
-              <TrendsCard weightUnit={goals.weightUnit} goals={goals} />
-            </div>
-          )}
-        </section>
-      </main>
-
-      {/* Edit Entry Dialog */}
-      {editingEntry && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Edit food entry"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-3"
-        >
-          <form onSubmit={handleSaveEdit} className="panel w-full max-w-md p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold uppercase tracking-wider">Edit entry</h2>
-              <button
-                type="button"
-                onClick={() => setEditingEntry(null)}
-                className="btn btn-ghost px-2 py-1"
-              >
-                Close
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <div className="sm:col-span-2">
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">Name</label>
-                <input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="field w-full"
-                  required
-                />
-              </div>
-              <div>
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">Meal</label>
-                <select
-                  value={editMeal}
-                  onChange={(e) => setEditMeal(e.target.value as MealType)}
-                  className="field w-full"
-                >
-                  {MEALS.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {editingEntry.quantity != null && (
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">Amount</label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={editQty}
-                    onChange={(e) => handleQtyChange(e.target.value)}
-                    className="field num w-full"
-                  />
-                </div>
-                <div>
-                  <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">Unit</label>
-                  <select
-                    value={editUnit}
-                    onChange={(e) => {
-                      const nextU = e.target.value as QuantityUnit;
-                      setEditQty((prev) => restateAmount(prev, editUnit, nextU));
-                      setEditUnit(nextU);
-                    }}
-                    className="field w-full"
-                  >
-                    {(editingEntry.quantityUnit
-                      ? comparableUnits(editingEntry.quantityUnit)
-                      : QUANTITY_UNITS
-                    ).map((u) => (
-                      <option key={u} value={u}>
-                        {unitLabel(u)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-4 gap-2">
-              <div>
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">Kcal</label>
-                <input
-                  type="number"
-                  value={editCal}
-                  onChange={(e) => setEditCal(e.target.value)}
-                  className="field num w-full"
-                />
-              </div>
-              <div>
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">P (g)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={editPro}
-                  onChange={(e) => setEditPro(e.target.value)}
-                  className="field num w-full"
-                />
-              </div>
-              <div>
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">C (g)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={editCarb}
-                  onChange={(e) => setEditCarb(e.target.value)}
-                  className="field num w-full"
-                />
-              </div>
-              <div>
-                <label className="block text-2xs uppercase tracking-wider text-ink-faint mb-1">F (g)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={editFat}
-                  onChange={(e) => setEditFat(e.target.value)}
-                  className="field num w-full"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2 border-t border-line-soft">
-              <button type="button" onClick={() => setEditingEntry(null)} className="btn btn-ghost">
-                Cancel
-              </button>
-              <button type="submit" className="btn btn-primary">
-                Save
-              </button>
-            </div>
-          </form>
         </div>
+      </main>
+    );
+  }
+
+  // Cross-faded, not just swapped: the skeleton (same shell and column the
+  // ready tree below uses — nav, width, padding, so nothing shifts) settles
+  // into the real page instead of the account fetch resolving as a hard cut.
+  const content = !ready ? (
+    <div className="mx-auto max-w-2xl px-3 pb-32 pt-3">
+      <DashboardSkeleton date={date} />
+      <BottomNav active={tab} onChange={goTab} />
+    </div>
+  ) : (
+    <div className="mx-auto max-w-2xl px-3 pb-32 pt-3">
+      <div className="motion-view">
+      <CrossFade transitionKey={tab} classPrefix="motion-tab-fade" timeoutMs={280}>
+      {tab === "food" && (
+        <FoodTab
+          date={date}
+          setDate={setDate}
+          goTab={goTab}
+          goals={goals}
+          weightLogs={weightLogs}
+          onWeightLogsChange={setWeightLogs}
+          entries={entries}
+          summary={summary}
+          loadedDate={loadedDate}
+          dayError={dayError}
+          staleSince={staleSince}
+          refreshing={refreshing}
+          lastLoaded={lastLoaded}
+          revalidate={revalidate}
+          loadDay={loadDay}
+          updateEntry={updateEntry}
+          removeEntry={removeEntry}
+          copyEntry={copyEntry}
+          copyMeal={copyMeal}
+          clearMeal={clearMeal}
+          stripEnd={stripEnd}
+          dayTotals={dayTotals}
+          meal={meal}
+          mealConfirmed={mealConfirmed}
+          setMeal={setMeal}
+          showAdd={showAdd}
+          setShowAdd={setShowAdd}
+          userId={userId}
+          favorites={favorites}
+          recent={recent}
+          copied={copied}
+          dropCopy={dropCopy}
+          onQuickAddDataChanged={refreshQuickAdd}
+          trends={trends}
+          trendsError={trendsError}
+          trendRange={trendRange}
+          setTrendRange={setTrendRange}
+          trendsOpen={trendsOpen}
+          toggleTrends={toggleTrends}
+          retryTrends={retryTrends}
+          onOpenShortcuts={() => setShowShortcuts(true)}
+        />
       )}
 
-      <BottomNav active="food" />
-    </>
+      {tab === "workout" && (
+        <>
+          <WorkoutNavigator
+            userId={userId}
+            currentDate={date}
+            onSelectDate={setDate}
+            todayDate={todayStr()}
+            refreshTrigger={workoutRefreshKey}
+          />
+
+          <DayTransition transitionKey={`workout:${date}`}>
+            <WorkoutCard
+              key={date}
+              userId={userId}
+              date={date}
+              weightUnit={goals.weightUnit || "kg"}
+              onToast={(m) => toast(m)}
+              onWorkoutSaved={() => setWorkoutRefreshKey((k) => k + 1)}
+            />
+          </DayTransition>
+
+          <div className="mt-3 space-y-2">
+            <WorkoutProgressCard
+              weightUnit={goals.weightUnit || "kg"}
+              refreshTrigger={workoutRefreshKey}
+            />
+            <WorkoutSummaryCard
+              weightUnit={goals.weightUnit || "kg"}
+              refreshTrigger={workoutRefreshKey}
+            />
+          </div>
+        </>
+      )}
+
+      {tab === "settings" && (
+        <SettingsTab
+          email={email}
+          goals={goals}
+          setGoals={setGoals}
+          latestWeight={weightLogs.length ? weightLogs[weightLogs.length - 1].weight : null}
+          mcpUrl={mcpUrl}
+          displayedMcpUrl={displayedMcpUrl}
+          urlRevealed={urlRevealed}
+          setUrlRevealed={setUrlRevealed}
+          copyUrl={copyUrl}
+          urlCopied={urlCopied}
+          regenerateKey={regenerateKey}
+          confirmingRegenerate={confirmingRegenerate}
+          setConfirmingRegenerate={setConfirmingRegenerate}
+          exporting={exporting}
+          downloadExport={downloadExport}
+          onOpenWorkoutImport={() => setShowWorkoutImportModal(true)}
+          onOpenShortcuts={() => setShowShortcuts(true)}
+          logout={logout}
+        />
+      )}
+      </CrossFade>
+      </div>
+
+      {/* Always rendered (not gated on showWorkoutImportModal) so closing it
+          animates out — conditionally mounting would remove Dialog from the
+          tree before it gets a frame to exit. */}
+      <WorkoutImportModal
+        open={showWorkoutImportModal}
+        weightUnit={goals.weightUnit || "kg"}
+        onClose={() => setShowWorkoutImportModal(false)}
+        onSuccess={(count) => {
+          toast(`Successfully imported ${count} workout${count === 1 ? "" : "s"}`);
+          setShowWorkoutImportModal(false);
+          setWorkoutRefreshKey((k) => k + 1);
+        }}
+      />
+
+      <ShortcutsModal
+        isOpen={showShortcuts}
+        onClose={() => setShowShortcuts(false)}
+      />
+
+      <BottomNav active={tab} onChange={goTab} />
+    </div>
   );
+
+  return <CrossFade transitionKey={ready ? "ready" : "loading"}>{content}</CrossFade>;
 }

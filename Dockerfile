@@ -27,7 +27,7 @@ RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-COPY --from=builder /app/migrations ./migrations
+COPY --from=builder /app/sqlite-migrations ./sqlite-migrations
 COPY --from=builder /app/scripts ./scripts
 COPY --from=deps /app/node_modules/tsx ./node_modules/tsx
 COPY --from=deps /app/node_modules/kysely ./node_modules/kysely

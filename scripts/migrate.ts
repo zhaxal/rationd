@@ -1,7 +1,7 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { Migrator, FileMigrationProvider } from "kysely";
-import { db, sqlite } from "../src/database";
+import { db } from "../src/database";
 
 export async function runMigrations() {
   const migrator = new Migrator({
@@ -9,7 +9,7 @@ export async function runMigrations() {
     provider: new FileMigrationProvider({
       fs,
       path,
-      migrationFolder: path.resolve(process.cwd(), "migrations"),
+      migrationFolder: path.resolve(process.cwd(), "sqlite-migrations"),
     }),
   });
 
@@ -35,12 +35,10 @@ const isCli =
 
 if (isCli) {
   runMigrations()
-    .then(() => {
-      sqlite.close();
-    })
-    .catch((err) => {
+    .then(() => db.destroy())
+    .catch(async (err) => {
       console.error(err);
-      sqlite.close();
+      await db.destroy();
       process.exit(1);
     });
 }

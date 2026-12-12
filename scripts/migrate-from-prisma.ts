@@ -64,7 +64,7 @@ export async function migrateFromPrisma(
     provider: new FileMigrationProvider({
       fs: fsp,
       path,
-      migrationFolder: path.resolve(process.cwd(), "migrations"),
+      migrationFolder: path.resolve(process.cwd(), "sqlite-migrations"),
     }),
   });
   const { error } = await migrator.migrateToLatest();

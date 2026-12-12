@@ -25,7 +25,7 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const status = getRegistrationStatus();
+      const status = await getRegistrationStatus();
       res.status(200).json(status);
       return;
     }
@@ -53,7 +53,7 @@ export default async function handler(
           return;
         }
 
-        const regState = getRegistrationStatus();
+        const regState = await getRegistrationStatus();
         if (!regState.open) {
           clientFailures.hit(ipKey);
           res.status(403).json({ error: "Registration is closed" });

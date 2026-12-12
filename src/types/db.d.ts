@@ -122,7 +122,7 @@ export interface User {
   daily_sodium: number | null;
   daily_sugar: number | null;
   email: string;
-  emailVerified: Generated<number>;
+  emailVerified: Generated<number | boolean>;
   height_cm: number | null;
   id: string;
   image: string | null;

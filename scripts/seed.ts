@@ -1,5 +1,5 @@
 import bcrypt from "bcryptjs";
-import { db, sqlite } from "../src/database";
+import { db } from "../src/database";
 import { generateApiKey, generateId } from "../src/lib/get-user";
 
 async function seed() {
@@ -111,9 +111,9 @@ async function seed() {
 }
 
 seed()
-  .then(() => sqlite.close())
-  .catch((err) => {
+  .then(() => db.destroy())
+  .catch(async (err) => {
     console.error(err);
-    sqlite.close();
+    await db.destroy();
     process.exit(1);
   });

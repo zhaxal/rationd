@@ -3,7 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { fromNodeHeaders } from "better-auth/node";
 import type { Selectable } from "kysely";
-import { db, sqlite } from "@/database";
+import { db } from "@/database";
 import { auth } from "@/lib/auth";
 import type { User } from "@/types/db";
 
@@ -99,9 +99,12 @@ export function clientIp(req: IncomingMessage): string {
 
 // ── Registration gating ───────────────────────────────────────────────────
 
-export function getRegistrationStatus(): { open: boolean; inviteRequired: boolean } {
-  const row = sqlite.prepare("SELECT COUNT(*) as c FROM user").get() as { c: number } | undefined;
-  const count = row?.c ?? 0;
+export async function getRegistrationStatus(): Promise<{ open: boolean; inviteRequired: boolean }> {
+  const row = await db
+    .selectFrom("user")
+    .select(db.fn.countAll<number>().as("c"))
+    .executeTakeFirst();
+  const count = Number(row?.c ?? 0);
   if (count === 0) {
     return { open: true, inviteRequired: false };
   }

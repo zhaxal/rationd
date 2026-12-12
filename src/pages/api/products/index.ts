@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { db } from "@/database";
+import { db, likeOperator } from "@/database";
 import { getAuthUser } from "@/lib/get-user";
 import { ProductServiceError, serializeProduct, upsertProduct } from "@/lib/products";
 import { isServingUnit, parseStrictNumber, type Basis, type ServingUnit } from "@/lib/units";
@@ -26,7 +26,7 @@ export default async function handler(
 
       if (q) {
         query = query.where((eb) =>
-          eb.or([eb("name", "like", `%${q}%`), eb("brand", "like", `%${q}%`)]),
+          eb.or([eb("name", likeOperator, `%${q}%`), eb("brand", likeOperator, `%${q}%`)]),
         );
       }
 

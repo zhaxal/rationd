@@ -12,6 +12,6 @@ export default defineConfig({
     database: new Database(resolveDbPath()),
   }),
   migrations: {
-    migrationFolder: "migrations",
+    migrationFolder: "sqlite-migrations",
   },
 });

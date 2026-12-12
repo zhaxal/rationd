@@ -2,7 +2,19 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
-import { sqlite } from "@/database";
+import { db, dbType } from "@/database";
+
+function resolveTrustedOrigins(): string[] | undefined {
+  const origins = [
+    process.env.PUBLIC_ORIGIN,
+    process.env.AMPLIFY_APP_URL,
+    process.env.BETTER_AUTH_URL,
+  ]
+    .flatMap((v) => (v ? v.split(",") : []))
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return origins.length > 0 ? Array.from(new Set(origins)) : undefined;
+}
 
 function resolveAuthSecret(): string {
   const secret = process.env.BETTER_AUTH_SECRET || process.env.JWT_SECRET;
@@ -24,9 +36,9 @@ function inviteMatches(candidate: unknown, expected: string): boolean {
 }
 
 export const auth = betterAuth({
-  database: sqlite,
+  database: { db, type: dbType },
   secret: resolveAuthSecret(),
-  trustedOrigins: process.env.PUBLIC_ORIGIN ? [process.env.PUBLIC_ORIGIN] : undefined,
+  trustedOrigins: resolveTrustedOrigins(),
   emailAndPassword: {
     enabled: true,
     autoSignIn: true,
@@ -84,8 +96,11 @@ export const auth = betterAuth({
         if (ctx.body && typeof ctx.body.email === "string") {
           ctx.body.email = ctx.body.email.trim().toLowerCase();
         }
-        const row = sqlite.prepare("SELECT COUNT(*) as c FROM user").get() as { c: number } | undefined;
-        const count = row?.c ?? 0;
+        const row = await db
+          .selectFrom("user")
+          .select(db.fn.countAll<number>().as("c"))
+          .executeTakeFirst();
+        const count = Number(row?.c ?? 0);
         if (count > 0) {
           const invite = process.env.INVITE_CODE?.trim() || "";
           if (!invite) {

@@ -15,14 +15,31 @@
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-over: var(--over);
+  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, "Cascadia Mono", "Segoe UI Mono", Consolas, "Liberation Mono", monospace;
   --text-2xs: 0.6875rem;
   --text-2xs--line-height: 0.875rem;
+  --radius-sm: 0.125rem;
   --radius: 0.25rem;
-  --radius-sm: 0.25rem;
   --radius-md: 0.3125rem;
   --radius-lg: 0.375rem;
 }
 
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--line);
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* ── Instrument-panel tokens ───────────────────────────────────────────────
+   Near-monochrome surfaces with a single signal colour, so the numbers carry
+   the design rather than decoration. Every token is defined here for light and
+   overridden wholesale for dark. */
 :root {
   --bg: #eceef1;
   --panel: #ffffff;
@@ -31,6 +48,8 @@
   --line-soft: #e7eaef;
   --ink: #11151b;
   --ink-dim: #58616f;
+  /* The annotation layer carries labels, units and placeholders at 11px, so it
+     must clear 4.5:1 on panel, panel-2 and bg. #8891a0 measured 3.18/2.97/2.74. */
   --ink-faint: #636c7a;
   --accent: #b45309;
   --ok: #15803d;
@@ -48,6 +67,7 @@
   --line-soft: #1a2029;
   --ink: #e7ebf1;
   --ink-dim: #8a94a4;
+  /* Same rule in dark: #5b6473 measured 3.07/2.90/3.28. */
   --ink-faint: #7d8797;
   --accent: #f59e0b;
   --ok: #4ade80;
@@ -55,14 +75,6 @@
   --over: #ef5350;
   --grid: rgba(255, 255, 255, 0.035);
   color-scheme: dark;
-}
-
-@layer base {
-  *,
-  ::before,
-  ::after {
-    border-color: var(--line);
-  }
 }
 
 html,
@@ -79,24 +91,586 @@ body {
   font-family:
     ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica,
     Arial, sans-serif;
+  /* All four insets, not just the bottom. `viewport-fit: cover` extends the web
+     view into every safe area, and only the bottom one was ever padded — so in
+     the installed PWA the top of the page ran under the notch and the Dynamic
+     Island. The left/right pair matters only in landscape, and costs nothing in
+     portrait, where they are 0. */
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
   padding-left: env(safe-area-inset-left);
   padding-right: env(safe-area-inset-right);
 }
 
+/* A full-height screen inside a body that is already inset. `min-h-screen` is
+   100vh, which is the whole display including the safe areas — adding it to a
+   padded body overflows by exactly the inset and leaves the page rocking. */
 .min-h-safe {
   min-height: calc(
     100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)
   );
 }
 
-.panel {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.25rem;
+/* A panel is a bordered region, not a floating card — square, hairline, flat. */
+@layer components {
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    @apply rounded;
+  }
 }
 
+/* ── Motion ────────────────────────────────────────────────────────────────
+   This interface is an instrument, so movement describes a reading settling,
+   not a page performing for the user. The shared layer stays on composited
+   properties and leaves every default state visible when motion is disabled. */
+.motion-meter-fill {
+  transform-origin: left center;
+}
+
+/* Loading keeps the current instrument surface legible while its next reading
+   is in flight. The static state remains useful when motion is reduced. */
+@layer components {
+  .loading-skeleton {
+    display: block;
+    border-radius: 2px;
+    background: var(--line-soft);
+  }
+}
+
+/* The shared cross-fade behind a changing day's reading, a route change
+   (dashboard ↔ login ↔ register), and the loading-to-ready handoff on first
+   load — see components/CrossFade.tsx. Without this, each of those swaps a
+   whole subtree in one commit and the outgoing one just vanishes.
+
+   The entering/current layer is the only one that sizes this container —
+   the leaving layer is lifted out of flow with `position: absolute` so it
+   overlaps on top instead of sharing a track with it. A grid-stack of both
+   (each sized by its own content) sizes the shared track to whichever is
+   taller, then snaps to the survivor's height the instant the leaving layer
+   unmounts — a real layout jump whenever the two differ in height, which
+   reads as the transition itself being jittery.
+
+   Opacity only, deliberately: a transformed ancestor would create a new
+   containing block and drag any `position: fixed` descendant (the bottom
+   nav, most often) along with the animation instead of leaving it pinned to
+   the viewport. */
+.motion-cross-fade {
+  position: relative;
+  min-width: 0;
+}
+
+.motion-cross-fade__layer {
+  min-width: 0;
+}
+
+.motion-cross-fade__layer--leaving {
+  position: absolute;
+  inset: 0;
+}
+
+.motion-cross-fade__layer--entering,
+.motion-cross-fade__layer--leaving {
+  pointer-events: none;
+}
+
+/* ── Directional day transition ───────────────────────────────────────────
+   Used by DayTransition.tsx: when the date changes, the outgoing reading
+   slides out in the direction the calendar moved and the incoming one enters
+   from the opposite edge. Surface-state changes on the same date (loading →
+   ready) use a plain opacity fade instead.
+
+   Transforms are on the layer divs, not the container, so position:fixed
+   descendants stay pinned. The container clips overflow so a departing
+   reading does not flash beside the incoming one. */
+.motion-day-slide {
+  position: relative;
+  min-width: 0;
+}
+
+/* Clip only while a departing layer is still on screen — at rest, the
+   container allows normal overflow for any menus or tooltips inside. */
+.motion-day-slide:has(> .motion-day-layer--leaving-left),
+.motion-day-slide:has(> .motion-day-layer--leaving-right) {
+  overflow: hidden;
+}
+
+.motion-day-layer {
+  min-width: 0;
+}
+
+.motion-day-layer--leaving-left,
+.motion-day-layer--leaving-right,
+.motion-day-layer--leaving-fade {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.motion-day-layer--entering-left,
+.motion-day-layer--entering-right,
+.motion-day-layer--entering-fade {
+  pointer-events: none;
+}
+
+/* ── Tab cross-fade ───────────────────────────────────────────────────────
+   Used by TabCrossFade in app/page.tsx: the outgoing tab surface fades out
+   underneath the incoming one. Opacity only — no transform on the container
+   so position:fixed children (bottom nav) stay put. */
+.motion-tab-fade {
+  position: relative;
+  min-width: 0;
+}
+
+.motion-tab-fade__layer {
+  min-width: 0;
+}
+
+.motion-tab-fade__layer--leaving {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.motion-tab-fade__layer--entering {
+  pointer-events: none;
+}
+
+/* A chart is a meter that never resolved into one number — the bars fill and
+   the line draws for the same reason a meter's bar fills, so the reveal
+   reuses that vocabulary instead of inventing a data-viz-specific one. Base
+   state (no transform, no clip) keeps every mark visible with motion off. */
+.motion-chart-bar {
+  transform-box: fill-box;
+  transform-origin: bottom;
+}
+
+/* A neutral black scrim works in both themes. Using --ink made dark mode's
+   light foreground wash the page white, obscuring the backdrop blur itself. */
+.motion-dialog-scrim {
+  background: rgb(4 8 13 / 48%);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+/* A dialog mid-close is still visible but already decided; nothing in it
+   should be tappable while it fades out from under the user's next tap. */
+.motion-dialog-scrim--closing,
+.motion-dialog-panel--closing {
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  body {
+    transition:
+      background-color 180ms ease-out,
+      color 180ms ease-out;
+  }
+
+  .panel {
+    transition:
+      background-color 180ms ease-out,
+      border-color 180ms ease-out;
+  }
+
+  .motion-meter-fill {
+    transition:
+      transform 500ms cubic-bezier(0.16, 1, 0.3, 1),
+      background-color 150ms ease-out;
+  }
+
+  /* Bars grow from their own baseline like a meter filling. Capped stagger:
+     a 90-bar "all time" window still finishes cascading in under 200ms. */
+  .motion-chart-bar {
+    animation: bar-grow 500ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation-delay: calc(min(var(--bar-index, 0), 15) * 12ms);
+  }
+
+  .motion-chart-ref-line {
+    animation: day-surface-enter 220ms ease-out both;
+    animation-delay: 260ms;
+  }
+
+  .motion-chart-line {
+    animation: chart-line-enter 550ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-state-enter {
+    animation: list-item-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .loading-skeleton {
+    animation: loading-skeleton-pulse 1.1s ease-in-out infinite alternate;
+  }
+
+  .motion-cross-fade__layer--entering,
+  .motion-day-surface {
+    animation: day-surface-enter 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-cross-fade__layer--leaving {
+    animation: day-surface-leave 110ms ease-in both;
+  }
+
+  .motion-press:not(:disabled):active,
+  .motion-segment:not(:disabled):active,
+  .motion-nav-tab:not(:disabled):active,
+  .btn:not(:disabled):active,
+  .glyph-btn:not(:disabled):active {
+    translate: 0 1px;
+  }
+
+  .motion-nav-tab > svg {
+    transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .motion-nav-tab--active > svg {
+    transform: translateY(-1px) scale(1.07);
+  }
+
+  /* ── Directional day slide ─────────────────────────────────────────────── */
+  .motion-day-layer--entering-left {
+    animation: day-slide-in-left 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-day-layer--entering-right {
+    animation: day-slide-in-right 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-day-layer--leaving-left {
+    animation: day-slide-out-left 180ms ease-in both;
+  }
+
+  .motion-day-layer--leaving-right {
+    animation: day-slide-out-right 180ms ease-in both;
+  }
+
+  /* Same-day surface changes (loading → ready) use a plain opacity fade. */
+  .motion-day-layer--entering-fade {
+    animation: day-surface-enter 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-day-layer--leaving-fade {
+    animation: day-surface-leave 110ms ease-in both;
+  }
+
+  /* ── Tab cross-fade ──────────────────────────────────────────────────── */
+  .motion-tab-fade__layer--entering {
+    animation: tab-fade-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-tab-fade__layer--leaving {
+    animation: tab-fade-leave 160ms ease-in both;
+  }
+
+  /* ── Week strip segments: smooth active-state tracking ───────────────── */
+  .motion-segment {
+    transition:
+      background-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .motion-disclosure-content {
+    animation: disclosure-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  /* Exit faster than entrance, and pointer-events: none so a hidden field
+     cannot be tabbed or clicked into while it is on its way out. */
+  .motion-disclosure-content--closing {
+    animation: disclosure-leave 130ms ease-in both;
+    pointer-events: none;
+  }
+
+  .motion-dialog-scrim {
+    animation: dialog-scrim-enter 160ms ease-out both;
+  }
+
+  .motion-dialog-panel {
+    animation: dialog-sheet-enter 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-dialog-panel--fullscreen {
+    animation: dialog-fullscreen-enter 180ms ease-out both;
+  }
+
+  /* Exit faster than entrance, and quicker than the day/page cross-fades —
+     a dialog closing is a direct dismissal, not a reading settling in. */
+  .motion-dialog-scrim--closing {
+    animation: dialog-scrim-leave 110ms ease-in both;
+  }
+
+  .motion-dialog-panel--closing {
+    animation: dialog-sheet-leave 170ms cubic-bezier(0.4, 0, 1, 1) both;
+  }
+
+  .motion-dialog-panel--closing.motion-dialog-panel--fullscreen {
+    animation: dialog-fullscreen-leave 130ms ease-in both;
+  }
+
+  .motion-toast {
+    animation: toast-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-list-item {
+    animation: list-item-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .motion-list-item:nth-child(2) {
+    animation-delay: 30ms;
+  }
+
+  .motion-list-item:nth-child(3) {
+    animation-delay: 60ms;
+  }
+
+  .motion-list-item:nth-child(4) {
+    animation-delay: 90ms;
+  }
+
+  .motion-list-item:nth-child(5) {
+    animation-delay: 120ms;
+  }
+
+  .motion-list-item:nth-child(6) {
+    animation-delay: 150ms;
+  }
+}
+
+@media (min-width: 640px) and (prefers-reduced-motion: no-preference) {
+  .motion-dialog-panel:not(.motion-dialog-panel--fullscreen) {
+    animation-name: dialog-pop-enter;
+  }
+
+  .motion-dialog-panel--closing:not(.motion-dialog-panel--fullscreen) {
+    animation-name: dialog-pop-leave;
+  }
+}
+
+/* ── Day slide keyframes ──────────────────────────────────────────────────
+   Short horizontal movement (16px) conveys calendar direction without making
+   content feel distant. Opacity starts at 0.4 instead of 0 so the new content
+   is already partially legible on the first painted frame, which shortens the
+   perceived transition. Exit is faster than entrance. */
+@keyframes day-slide-in-left {
+  from {
+    opacity: 0.4;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes day-slide-in-right {
+  from {
+    opacity: 0.4;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes day-slide-out-left {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+@keyframes day-slide-out-right {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+/* ── Tab cross-fade keyframes ─────────────────────────────────────────────
+   Opacity + a very short vertical settle. The tab surface is large, so
+   spatial movement is kept to 4px — just enough to give the eye a landing
+   point without the whole page appearing to jump. */
+@keyframes tab-fade-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tab-fade-leave {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes disclosure-enter {
+  from {
+    opacity: 0.02;
+    transform: translateY(-3px);
+    clip-path: inset(0 0 12% 0);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    clip-path: inset(0);
+  }
+}
+
+@keyframes disclosure-leave {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+    clip-path: inset(0);
+  }
+  to {
+    opacity: 0.02;
+    transform: translateY(-3px);
+    clip-path: inset(0 0 12% 0);
+  }
+}
+
+@keyframes dialog-scrim-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes dialog-sheet-enter {
+  from {
+    opacity: 0.7;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dialog-pop-enter {
+  from {
+    opacity: 0.7;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dialog-fullscreen-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dialog-scrim-leave {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes dialog-sheet-leave {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+@keyframes dialog-pop-leave {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
+@keyframes dialog-fullscreen-leave {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@keyframes toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    clip-path: inset(0);
+  }
+}
+
+@keyframes bar-grow {
+  from { transform: scaleY(0); }
+  to { transform: scaleY(1); }
+}
+
+@keyframes chart-line-enter {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
+
+@keyframes list-item-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes loading-skeleton-pulse {
+  from { opacity: 0.58; }
+  to { opacity: 1; }
+}
+
+@keyframes day-surface-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes day-surface-leave {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+/* Faint engineering grid, used behind the day readout. */
 .gridlines {
   background-image:
     linear-gradient(to right, var(--grid) 1px, transparent 1px),
@@ -104,6 +678,7 @@ body {
   background-size: 16px 16px;
 }
 
+/* All numerals: monospace + tabular so columns align and digits never jitter. */
 .num {
   font-family:
     ui-monospace, "SFMono-Regular", "SF Mono", Menlo, "Cascadia Mono",
@@ -111,6 +686,22 @@ body {
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
   letter-spacing: -0.01em;
+}
+
+/* A glyph control grows its own box rather than projecting an invisible one.
+   An earlier `.hit` helper cast a fixed 44x44 pseudo-element from the glyph's
+   centre; inside a 24px chip that overhung the control beside it, so a tap
+   meant for "log this favorite" could land on "delete it". Real padding on a
+   real flex box cannot overlap a sibling. */
+@layer components {
+  .glyph-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 32px;
+    padding: 8px;
+    flex-shrink: 0;
+  }
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -121,11 +712,17 @@ body {
   scrollbar-width: none;
 }
 
+/* Subtle edge fade mask for horizontal scroll trays to indicate overflow */
 .scroll-fade-x {
   -webkit-mask-image: linear-gradient(to right, black calc(100% - 24px), transparent 100%);
   mask-image: linear-gradient(to right, black calc(100% - 24px), transparent 100%);
 }
 
+/* Inputs inherit the panel language rather than browser chrome.
+   Wrapped in @layer components so Tailwind orders it before the utilities
+   layer — otherwise this rule's own px-2 sits later in the stylesheet than
+   utility classes of equal specificity (e.g. pl-8 for a leading icon) and
+   wins by source order, silently cancelling the override. */
 @layer components {
   .field {
     background: var(--panel-2);
@@ -143,28 +740,22 @@ body {
     opacity: 0.5;
     cursor: not-allowed;
   }
-
-  .btn {
-    @apply rounded px-3 py-1.5 text-xs font-semibold uppercase tracking-wide transition-colors cursor-pointer;
-  }
-  .btn-primary {
-    background: var(--ink);
-    color: var(--panel);
-  }
-  .btn-primary:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-  .btn-ghost {
-    border: 1px solid var(--line);
-    color: var(--ink-dim);
-  }
-  .btn-ghost:hover {
-    color: var(--ink);
-    border-color: var(--ink-faint);
-  }
 }
 
+/* ── The workout note editor ───────────────────────────────────────────────
+   Syntax highlighting on a plain textarea: a <pre> of tokenised spans sits
+   directly under a textarea whose own glyphs are transparent. The caret,
+   selection, undo stack and keyboard stay the platform's, and the note stays
+   the plain text that round-trips to Obsidian — only the colour is ours.
+
+   The illusion holds only while both layers lay their glyphs on exactly the
+   same grid, so every metric that moves a glyph is declared once, for both:
+   font, size, line height, padding, border width, wrapping, and the scrollbar
+   gutter, which is reserved on both so a scrollbar appearing in the textarea
+   cannot re-wrap one layer and not the other.
+
+   The highlight layer carries the field's background and border, because the
+   textarea on top of it must be transparent to show it through. */
 .note-editor {
   background: var(--panel-2);
   border: 1px solid var(--line-soft);
@@ -216,6 +807,9 @@ body {
 }
 
 .note-editor__input {
+  /* Block, so the wrapper takes the textarea's height exactly: an inline-block
+     leaves room for a descender under it, and the layer below — which draws the
+     border — would stand a few pixels proud of the field it is tracing. */
   display: block;
   position: relative;
   z-index: 1;
@@ -234,16 +828,27 @@ body {
   opacity: 0.6;
 }
 
+/* The selection has to be translucent — it is painted in the textarea's layer,
+   over glyphs that live in the one below — and keep transparent glyphs so
+   selected text never doubles over the <pre> layer. */
 .note-editor__input::selection {
   background: color-mix(in srgb, var(--accent) 28%, transparent);
   color: transparent;
   -webkit-text-fill-color: transparent;
 }
 
+/* The accent focus border every other field carries, on the outer wrapper
+   because the textarea and highlight layers carry no border of their own. */
 .note-editor:focus-within {
   border-color: var(--accent);
 }
 
+/* Token roles. No hue is introduced for syntax: the note is read tonally, the
+   way every other reading in this instrument is — names and figures in ink,
+   the annotation layer (units, bullets, separators, comments) in faint ink,
+   prose in dim. Weight/style stay 400/normal so <pre> glyphs never shift
+   advance width relative to the transparent <textarea>; emphasis uses a subtle
+   text-shadow that takes zero horizontal space. */
 .syn-heading {
   color: var(--ink);
   text-shadow: 0.45px 0 0 currentColor;
@@ -271,6 +876,44 @@ body {
   color: var(--ink-dim);
 }
 
+/* ── The iOS zoom floor ────────────────────────────────────────────────────
+   Safari zooms the whole viewport whenever a focused field's text is under
+   16px, and it does not zoom back out — every tap into every field left the
+   page magnified with no way back but a manual pinch.
+   
+   There is no way to opt out of that behaviour; `maximum-scale=1` would stop it
+   only by disabling pinch-zoom entirely, which this app deliberately preserves
+   (see app/layout.tsx). 16px on touch devices is the one remaining lever.
+   
+   Scoped to coarse pointers so the desktop keeps the documented 14px body
+   scale. Fields do get taller on a phone — and that is a second thing fixed
+   rather than a cost, since every one of them sat at 32–34px, well under the
+   44px touch target a thumb needs. */
+@media (pointer: coarse), (max-width: 480px) {
+  .field,
+  input,
+  select,
+  textarea,
+  /* The note editor's highlight layer is not a field, but it is a tracing of
+     one: it has to take every font-size change the textarea above it takes, or
+     the two grids of glyphs drift apart by a character every few words. */
+  .note-editor__highlight {
+    font-size: 16px !important;
+  }
+}
+
+/* ── Native control chrome ─────────────────────────────────────────────────
+   A number spinner, an OS select arrow and a calendar button are drawn by the
+   browser in its own language: three different metaphors, three weights, and
+   in dark mode two of them stay light. Inside a hairline monochrome panel they
+   read as holes in the design. These rules put them back on the system's
+   terms without replacing the native controls themselves — the date picker,
+   the option list and the numeric keyboard are all still the platform's. */
+
+/* Spinners fight a right-aligned figure and are unreachable on a phone. Arrow
+   keys and the numeric keyboard both still work without them. Applied to every
+   number input, not just `.field` — the grams box in the food search sits in
+   its own bordered wrapper and would otherwise be the one place they survive. */
 input[type="number"] {
   -moz-appearance: textfield;
   appearance: textfield;
@@ -281,25 +924,90 @@ input[type="number"]::-webkit-inner-spin-button {
   margin: 0;
 }
 
+/* One chevron, masked so it takes a token colour and follows the theme. Drawn
+   at lucide's weight and terminals so it belongs to the same icon family as the
+   bottom nav. The `+`/`2` disclosure glyph stays the Panel's alone: a select
+   opens the platform's own list, and must not claim to be a Panel. */
 select.field {
   -webkit-appearance: none;
   -moz-appearance: none;
   appearance: none;
   padding-right: 26px;
+  background-image: none;
+  background-repeat: no-repeat;
+}
+.select-wrap {
+  position: relative;
+  display: block;
+}
+.select-wrap::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  background-color: var(--ink-faint);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22m6%209%206%206%206-6%22%2F%3E%3C%2Fsvg%3E");
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
 }
 
+/* The calendar button is a fixed-colour bitmap in Chrome: black on a near-black
+   field in dark mode. Inverting it is the only way to reach it. */
+.field[type="date"]::-webkit-calendar-picker-indicator {
+  opacity: 0.55;
+  cursor: pointer;
+}
+.field[type="date"]:hover::-webkit-calendar-picker-indicator {
+  opacity: 0.9;
+}
 .dark .field[type="date"]::-webkit-calendar-picker-indicator {
   filter: invert(1);
 }
+/* Chrome renders the unfilled parts of a date in its own placeholder grey,
+   which does not track the theme. */
+.field[type="date"]::-webkit-datetime-edit-text,
+.field[type="date"]::-webkit-datetime-edit-month-field,
+.field[type="date"]::-webkit-datetime-edit-day-field,
+.field[type="date"]::-webkit-datetime-edit-year-field {
+  color: var(--ink);
+}
 
-@media (pointer: coarse), (max-width: 480px) {
-  .field,
-  input,
-  select,
-  textarea,
-  .note-editor__highlight {
-    font-size: 16px !important;
+/* Compact primary/secondary buttons. */
+@layer components {
+  .btn {
+    @apply rounded px-3 py-1.5 text-xs font-semibold uppercase tracking-wide transition-colors;
   }
+  .btn-primary {
+    background: var(--ink);
+    color: var(--panel);
+  }
+  .btn-primary:disabled {
+    opacity: 0.45;
+  }
+  .btn-ghost {
+    border: 1px solid var(--line);
+    color: var(--ink-dim);
+  }
+  .btn-ghost:hover {
+    color: var(--ink);
+    border-color: var(--ink-faint);
+  }
+}
+
+/* Keep the readout dense; interactive boxes still need space for a thumb.
+   Actual boxes, without overhanging hit areas that can steal adjacent taps. */
+@media (pointer: coarse), (max-width: 480px) {
+  /* `:not(.cell-btn)` carries two jobs. It exempts data cells (below), and it
+     lifts these rules to (0,1,1) so a single utility class like `min-h-[36px]`
+     can no longer outrank them — at plain `button` they lost every such match
+     and the control shipped at 36px on the one device that needs 44. */
   button:not(.cell-btn),
   a:not(.cell-btn),
   input:not([type="checkbox"]):not([type="radio"]),
@@ -307,17 +1015,17 @@ select.field {
   textarea {
     min-height: 44px;
   }
-  button:not(.cell-btn) {
-    min-width: 44px;
-  }
-  .cell-btn {
-    min-width: 0;
-    min-height: 0;
-  }
-  .text-2xs {
-    font-size: 0.75rem;
-    line-height: 1rem;
-  }
+  button:not(.cell-btn) { min-width: 44px; }
+  /* A chart mark that happens to be tappable is not a control: an adherence
+     day is sized by the range it belongs to, the way a bar is. Forcing 44px on
+     30 of them widened the document past the viewport and carried the fixed
+     bottom nav off screen with it. */
+  .cell-btn { min-width: 0; min-height: 0; }
+  a { display: inline-flex; align-items: center; }
+  .glyph-btn { margin: 0; min-width: 44px; min-height: 44px; }
+  /* Labels stay subordinate, but 12px survives motion and bright kitchens more
+     reliably than the desktop 11px annotation scale. */
+  .text-2xs { font-size: 0.75rem; line-height: 1rem; }
 }
 
 button:focus-visible,
@@ -325,4 +1033,12 @@ a:focus-visible,
 .field:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

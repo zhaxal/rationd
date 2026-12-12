@@ -18,7 +18,7 @@ function databaseFile() {
 }
 
 function migrationsInImage() {
-  const dir = process.env.MIGRATIONS_DIR ?? "migrations";
+  const dir = process.env.MIGRATIONS_DIR ?? "sqlite-migrations";
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && /\.(ts|js|mjs)$/.test(entry.name))

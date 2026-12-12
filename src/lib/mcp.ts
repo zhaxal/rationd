@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { db } from "@/database";
+import { db, likeOperator } from "@/database";
 import { clientFailures, clientIp, generateId, getUserByApiKey } from "./get-user";
 import { lookupOrFetchBarcode, ProductServiceError, upsertProduct } from "./products";
 import { resolvePublicOrigin } from "./openapi";
@@ -1073,7 +1073,7 @@ export async function callTool(
 
       if (query) {
         q = q.where((eb) =>
-          eb.or([eb("name", "like", `%${query}%`), eb("brand", "like", `%${query}%`)]),
+          eb.or([eb("name", likeOperator, `%${query}%`), eb("brand", likeOperator, `%${query}%`)]),
         );
       }
 
@@ -1616,7 +1616,7 @@ export async function callTool(
         .selectFrom("workout")
         .select("id")
         .where("user_id", "=", userId)
-        .where("title", "like", `%${routine}%`)
+        .where("title", likeOperator, `%${routine}%`)
         .orderBy("date", "desc")
         .executeTakeFirst();
 

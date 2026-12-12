@@ -1,53 +1,81 @@
-interface BarPoint {
-  label: string;
-  value: number;
-}
+"use client";
+
+import type { CSSProperties } from "react";
+
+/*
+ * Both charts stretch to their container with `preserveAspectRatio="none"`, so
+ * only two kinds of mark survive intact: a rect, and a stroke carrying
+ * `vector-effect="non-scaling-stroke"`. Anything else is scaled non-uniformly —
+ * which is why the bars no longer carry a corner radius (a 1-unit radius became
+ * ~6px wide and 1px tall) and why the line's points are drawn as zero-length
+ * round-capped strokes rather than circles, which rendered as flat ellipses.
+ *
+ * Stretching needs both axes given. With `w-full` alone the browser took the
+ * height from the viewBox's own 100:80 ratio — about 350px inside a 112px
+ * `overflow-hidden` frame — so the chart was cropped to its top third and only
+ * bars close to the maximum were visible at all. Every other day rendered
+ * below the fold of its own panel. `h-full` is what makes the viewBox map onto
+ * the frame the caller actually drew.
+ */
 
 interface BarChartProps {
-  data: BarPoint[];
-  reference?: number | null;
+  data: { label: string; value: number }[];
+  ariaLabel: string;
+  color?: string;
   height?: number;
-  accentColor?: string;
+  /** Draws a hairline at this value, so the bars read against a target. */
+  reference?: number | null;
+  /** Bars past `reference` take this colour. */
   overColor?: string;
 }
 
 export function BarChart({
   data,
+  ariaLabel,
+  color = "var(--accent)",
+  height = 80,
   reference = null,
-  height = 96,
-  accentColor = "var(--accent)",
   overColor = "var(--over)",
 }: BarChartProps) {
-  const maxVal = Math.max(
-    1,
-    reference ?? 0,
-    ...data.map((d) => d.value),
-  );
-  const w = 320;
-  const h = height;
-  const padY = 4;
-  const usableH = h - padY * 2;
-  const count = Math.max(1, data.length);
-  const step = w / count;
-  const barW = Math.max(1.5, step * 0.68);
-
-  const refY =
-    reference !== null && reference > 0
-      ? padY + usableH * (1 - reference / maxVal)
-      : null;
+  if (data.length === 0) return null;
+  // The reference line has to fit too, or a day under a goal it never reaches
+  // would push the goal off the top of the frame.
+  const max = Math.max(...data.map((d) => d.value), reference ?? 0, 1);
+  const w = 100 / data.length;
+  const refY = reference ? height - (reference / max) * (height - 4) : null;
 
   return (
     <svg
-      viewBox={`0 0 ${w} ${h}`}
+      viewBox={`0 0 100 ${height}`}
+      className="block h-full w-full"
       preserveAspectRatio="none"
-      className="w-full block"
-      style={{ height }}
+      role="img"
+      aria-label={ariaLabel}
     >
-      {refY !== null && (
+      <title>{ariaLabel}</title>
+      {data.map((d, i) => {
+        const barH = (d.value / max) * (height - 4);
+        const over = reference != null && d.value > reference;
+        return (
+          <rect
+            key={i}
+            className="motion-chart-bar"
+            style={{ "--bar-index": i } as CSSProperties}
+            x={i * w + w * 0.1}
+            y={height - barH}
+            width={w * 0.8}
+            height={barH}
+            fill={over ? overColor : color}
+            opacity={0.85}
+          />
+        );
+      })}
+      {refY != null && (
         <line
+          className="motion-chart-ref-line"
           x1={0}
           y1={refY}
-          x2={w}
+          x2={100}
           y2={refY}
           stroke="var(--ink-faint)"
           strokeWidth={1}
@@ -55,100 +83,69 @@ export function BarChart({
           vectorEffect="non-scaling-stroke"
         />
       )}
-      {data.map((d, i) => {
-        const barH = d.value > 0 ? Math.max(2, (d.value / maxVal) * usableH) : 0;
-        const x = i * step + (step - barW) / 2;
-        const y = padY + usableH - barH;
-        const isOver = reference !== null && reference > 0 && d.value > reference;
-        return (
-          <rect
-            key={`${d.label}-${i}`}
-            x={x}
-            y={y}
-            width={barW}
-            height={barH}
-            fill={isOver ? overColor : accentColor}
-            rx={1}
-          >
-            <title>{`${d.label}: ${d.value}`}</title>
-          </rect>
-        );
-      })}
     </svg>
   );
 }
 
-interface LinePoint {
-  label: string;
-  value: number;
-}
-
 interface LineChartProps {
-  data: LinePoint[];
-  height?: number;
+  data: { value: number }[];
+  ariaLabel: string;
   color?: string;
+  height?: number;
 }
 
-export function LineChart({
-  data,
-  height = 84,
-  color = "var(--accent)",
-}: LineChartProps) {
-  if (data.length === 0) return null;
-
-  const w = 320;
-  const h = height;
-  const padX = 6;
-  const padY = 8;
-  const usableW = w - padX * 2;
-  const usableH = h - padY * 2;
-
+export function LineChart({ data, ariaLabel, color = "var(--accent)", height = 80 }: LineChartProps) {
+  if (data.length < 2) return null;
   const vals = data.map((d) => d.value);
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
-  const span = maxV - minV || 1;
-
-  const pts = data.map((d, i) => {
-    const x = data.length === 1 ? w / 2 : padX + (i / (data.length - 1)) * usableW;
-    const y = padY + usableH - ((d.value - minV) / span) * usableH;
-    return { x, y, ...d };
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const range = max - min || 1;
+  const pad = 4;
+  const innerH = height - pad * 2;
+  const step = 100 / (data.length - 1);
+  const at = (i: number, v: number) => ({
+    x: i * step,
+    y: pad + innerH - ((v - min) / range) * innerH,
   });
 
-  const polyline = pts.map((p) => `${p.x},${p.y}`).join(" ");
+  const points = data.map((d, i) => { const p = at(i, d.value); return `${p.x},${p.y}`; }).join(" ");
 
   return (
     <svg
-      viewBox={`0 0 ${w} ${h}`}
+      viewBox={`0 0 100 ${height}`}
+      className="motion-chart-line block h-full w-full"
       preserveAspectRatio="none"
-      className="w-full block"
-      style={{ height }}
+      role="img"
+      aria-label={ariaLabel}
     >
-      {pts.length > 1 && (
-        <polyline
-          fill="none"
-          stroke={color}
-          strokeWidth={1.75}
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          vectorEffect="non-scaling-stroke"
-          points={polyline}
-        />
-      )}
-      {pts.map((p, i) => (
-        <line
-          key={`${p.label}-${i}`}
-          x1={p.x}
-          y1={p.y}
-          x2={p.x}
-          y2={p.y}
-          stroke={color}
-          strokeWidth={5}
-          strokeLinecap="round"
-          vectorEffect="non-scaling-stroke"
-        >
-          <title>{`${p.label}: ${p.value}`}</title>
-        </line>
-      ))}
+      <title>{ariaLabel}</title>
+      <polyline
+        points={points}
+        fill="none"
+        stroke={color}
+        strokeWidth={2}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        vectorEffect="non-scaling-stroke"
+      />
+      {data.map((d, i) => {
+        const p = at(i, d.value);
+        // A zero-length stroke with a round cap is a true circle of the stroke's
+        // width, and non-scaling-stroke keeps it round under the stretch.
+        return (
+          <line
+            key={i}
+            x1={p.x}
+            y1={p.y}
+            x2={p.x}
+            y2={p.y}
+            stroke={color}
+            strokeWidth={5}
+            strokeLinecap="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        );
+      })}
     </svg>
   );
 }

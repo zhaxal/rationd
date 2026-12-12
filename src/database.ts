@@ -1,8 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
-import Database from "better-sqlite3";
-import { Kysely, SqliteDialect } from "kysely";
+import { createDatabaseConnector } from "@aws-amplifygen3/db-js";
+import type BetterSqlite3 from "better-sqlite3";
+import { Kysely, PostgresDialect, SqliteDialect, type Dialect } from "kysely";
+import { Pool } from "pg";
 import type { DB } from "@/types/db";
+
+const usePostgres = Boolean(
+  process.env.AMPLIFY_BACKEND_BRANCH_ARN ||
+    process.env.AMPLIFY_DATABASE_HOST ||
+    process.env.AMPLIFY_BACKEND_URL ||
+    process.env.DATABASE_URL?.startsWith("postgres"),
+);
+
+export const dbType: "postgres" | "sqlite" = usePostgres ? "postgres" : "sqlite";
+export const likeOperator: "ilike" | "like" = usePostgres ? "ilike" : "like";
 
 export function resolveSqlitePath(rawUrl = process.env.DATABASE_URL || "file:./dev.db"): string {
   if (rawUrl === ":memory:" || rawUrl === "file::memory:") {
@@ -12,19 +24,50 @@ export function resolveSqlitePath(rawUrl = process.env.DATABASE_URL || "file:./d
   return path.resolve(stripped);
 }
 
-const dbPath = resolveSqlitePath();
-if (dbPath !== ":memory:") {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+let dialect: Dialect;
+
+if (usePostgres) {
+  dialect = new PostgresDialect({
+    pool: async () => {
+      if (
+        process.env.AMPLIFY_BACKEND_BRANCH_ARN ||
+        process.env.AMPLIFY_DATABASE_HOST ||
+        process.env.AMPLIFY_BACKEND_URL
+      ) {
+        const connector = createDatabaseConnector();
+        const cfg = await connector.pgConfig();
+        return new Pool({
+          ...cfg,
+          max: 5,
+          idleTimeoutMillis: 30_000,
+          connectionTimeoutMillis: 10_000,
+        });
+      }
+      return new Pool({
+        connectionString: process.env.DATABASE_URL,
+        max: 5,
+      });
+    },
+  });
+} else {
+  dialect = new SqliteDialect({
+    database: async () => {
+      const mod = await import(/* turbopackIgnore: true */ "better-sqlite3");
+      const Database = mod.default as typeof BetterSqlite3;
+      const dbPath = resolveSqlitePath();
+      if (dbPath !== ":memory:") {
+        fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      }
+      const instance = new Database(dbPath);
+      instance.pragma("journal_mode = WAL");
+      instance.pragma("foreign_keys = ON");
+      instance.pragma("busy_timeout = 5000");
+      return instance;
+    },
+  });
 }
 
-export const sqlite = new Database(dbPath);
-sqlite.pragma("journal_mode = WAL");
-sqlite.pragma("foreign_keys = ON");
-sqlite.pragma("busy_timeout = 5000");
-
-export const dialect = new SqliteDialect({
-  database: sqlite,
-});
+export { dialect };
 
 export const db = new Kysely<DB>({
   dialect,
