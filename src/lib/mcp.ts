@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { db, likeOperator } from "@/database";
-import { clientFailures, clientIp, generateId, getUserByApiKey } from "./get-user";
+import { db, likeContains } from "@/database";
+import { generateId, getUserByApiKey } from "./get-user";
 import { lookupOrFetchBarcode, ProductServiceError, upsertProduct } from "./products";
 import { resolvePublicOrigin } from "./openapi";
 import {
@@ -50,6 +50,7 @@ import {
   getWorkoutMuscleProgress,
   loadSerializedWorkout,
   upsertWorkoutForDay,
+  WorkoutValidationError,
 } from "./workout-stats";
 import { WORKOUT_TEMPLATES } from "./workout-templates";
 
@@ -401,7 +402,10 @@ export const TOOLS = [
           },
         },
         dryRun: { type: "boolean" },
-        overwrite: { type: "boolean" },
+        overwrite: {
+          type: "boolean",
+          description: "Whether to overwrite existing workouts on matching dates (default: false).",
+        },
       },
     },
   },
@@ -1073,7 +1077,7 @@ export async function callTool(
 
       if (query) {
         q = q.where((eb) =>
-          eb.or([eb("name", likeOperator, `%${query}%`), eb("brand", likeOperator, `%${query}%`)]),
+          eb.or([likeContains("name", query), likeContains("brand", query)]),
         );
       }
 
@@ -1500,16 +1504,23 @@ export async function callTool(
       const note = nonEmptyStr(rawArgs.note, "note", 50_000);
       const targetDateStr = dateParam ?? todayInTz(tz);
 
-      const { workout: saved, parsed: parsedWorkout } = await db.transaction().execute((trx) =>
-        upsertWorkoutForDay(trx, userId, {
-          date: targetDateStr,
-          title,
-          rawNote: note,
-          source: "mcp",
-          timezone: tz,
-          defaultUnit: userUnit,
-        }),
-      );
+      let saved: Awaited<ReturnType<typeof upsertWorkoutForDay>>["workout"];
+      let parsedWorkout: Awaited<ReturnType<typeof upsertWorkoutForDay>>["parsed"];
+      try {
+        ({ workout: saved, parsed: parsedWorkout } = await db.transaction().execute((trx) =>
+          upsertWorkoutForDay(trx, userId, {
+            date: targetDateStr,
+            title,
+            rawNote: note,
+            source: "mcp",
+            timezone: tz,
+            defaultUnit: userUnit,
+          }),
+        ));
+      } catch (err) {
+        if (err instanceof WorkoutValidationError) throw new ToolError(err.message);
+        throw err;
+      }
 
       const lines: string[] = [
         `Logged workout "${saved?.title ?? title ?? "Workout"}" for ${targetDateStr}:`,
@@ -1616,7 +1627,7 @@ export async function callTool(
         .selectFrom("workout")
         .select("id")
         .where("user_id", "=", userId)
-        .where("title", likeOperator, `%${routine}%`)
+        .where(likeContains("title", routine))
         .orderBy("date", "desc")
         .executeTakeFirst();
 
@@ -1657,7 +1668,7 @@ export async function callTool(
     case "import_workouts": {
       const markdown = str(rawArgs.markdown);
       const dryRun = Boolean(rawArgs.dryRun);
-      const overwrite = rawArgs.overwrite !== false;
+      const overwrite = rawArgs.overwrite === true;
 
       let itemsToImport: Array<{ date: string; title: string; rawNote: string }> = [];
 
@@ -1697,24 +1708,30 @@ export async function callTool(
         return `[DRY RUN PREVIEW] Found ${itemsToImport.length} workouts:\n${previews.join("\n")}\n\nCall import_workouts with dryRun: false to commit.`;
       }
 
-      const results = await db.transaction().execute(async (trx) => {
-        let createdCount = 0;
-        let updatedCount = 0;
-        for (const item of itemsToImport) {
-          const res = await upsertWorkoutForDay(trx, userId, {
-            date: item.date,
-            title: item.title,
-            rawNote: item.rawNote,
-            source: "mcp",
-            timezone: tz,
-            defaultUnit: userUnit,
-            overwrite,
-          });
-          if (res.status === "created") createdCount++;
-          else if (res.status === "updated") updatedCount++;
-        }
-        return { createdCount, updatedCount };
-      });
+      let results: { createdCount: number; updatedCount: number };
+      try {
+        results = await db.transaction().execute(async (trx) => {
+          let createdCount = 0;
+          let updatedCount = 0;
+          for (const item of itemsToImport) {
+            const res = await upsertWorkoutForDay(trx, userId, {
+              date: item.date,
+              title: item.title,
+              rawNote: item.rawNote,
+              source: "mcp",
+              timezone: tz,
+              defaultUnit: userUnit,
+              overwrite,
+            });
+            if (res.status === "created") createdCount++;
+            else if (res.status === "updated") updatedCount++;
+          }
+          return { createdCount, updatedCount };
+        });
+      } catch (err) {
+        if (err instanceof WorkoutValidationError) throw new ToolError(err.message);
+        throw err;
+      }
 
       return `Successfully imported ${results.createdCount + results.updatedCount} workouts (${results.createdCount} new, ${results.updatedCount} updated).`;
     }
@@ -1980,9 +1997,6 @@ export async function handleMcpRequest(req: NextApiRequest, res: NextApiResponse
     }
 
     if (!user) {
-      // Ensure invalid key check still increments rate limit if needed (getUserByApiKey already hits on bad key)
-      void clientFailures;
-      void clientIp;
       sendRpcError(
         res,
         id,

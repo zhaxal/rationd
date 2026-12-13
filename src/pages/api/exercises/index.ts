@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { db, likeOperator } from "@/database";
+import { db, likeContains } from "@/database";
 import { DEFAULT_EXERCISES, lookupMuscleGroup } from "@/lib/default-exercises";
 import { getAuthUser } from "@/lib/get-user";
 import { dayBoundsInTz, todayInTz } from "@/lib/time";
@@ -33,7 +33,7 @@ export default async function handler(
     .orderBy("updated_at", "desc");
 
   if (query) {
-    q = q.where("name", likeOperator, `%${query}%`);
+    q = q.where(likeContains("name", query));
   }
 
   const allUserExercises = await q.execute();

@@ -8,6 +8,7 @@ import exportHandler from "../src/pages/api/export";
 import favoritesHandler from "../src/pages/api/favorites/index";
 import goalsHandler from "../src/pages/api/goals";
 import productsHandler from "../src/pages/api/products/index";
+import productIdHandler from "../src/pages/api/products/[id]";
 import summaryHandler from "../src/pages/api/summary";
 import templatesHandler from "../src/pages/api/templates/index";
 import templateApplyHandler from "../src/pages/api/templates/[id]/apply";
@@ -136,5 +137,62 @@ describe("food, products, weight & export API", () => {
     });
     assert.equal(trendsRes.statusCode, 200);
     assert.ok(trendsRes.json<{ weight: Array<{ value: number }> }>().weight.length >= 1);
+  });
+
+  it("enforces brand/barcode length limits and escapes LIKE wildcards in product search", async () => {
+    const longBrand = await invokeHandler(productsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { name: "Milk", brand: "b".repeat(201), calories: 60 },
+    });
+    assert.equal(longBrand.statusCode, 422);
+
+    const longBarcode = await invokeHandler(productsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { name: "Milk", barcode: "1".repeat(65), calories: 60 },
+    });
+    assert.equal(longBarcode.statusCode, 422);
+
+    const p1 = await invokeHandler(productsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { name: "Rolled Oats", brand: "Plain", calories: 380 },
+    });
+    assert.equal(p1.statusCode, 201);
+    const id1 = p1.json<{ product: { id: string } }>().product.id;
+
+    const patchBrand = await invokeHandler(productIdHandler, {
+      method: "PATCH",
+      query: { id: id1 },
+      headers: { cookie },
+      body: { brand: "b".repeat(201) },
+    });
+    assert.equal(patchBrand.statusCode, 422);
+
+    const patchBarcode = await invokeHandler(productIdHandler, {
+      method: "PATCH",
+      query: { id: id1 },
+      headers: { cookie },
+      body: { barcode: "1".repeat(65) },
+    });
+    assert.equal(patchBarcode.statusCode, 422);
+
+    const p2 = await invokeHandler(productsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { name: "100% Whey", brand: "Test", calories: 400 },
+    });
+    assert.equal(p2.statusCode, 201);
+
+    const searchPct = await invokeHandler(productsHandler, {
+      method: "GET",
+      query: { q: "%" },
+      headers: { cookie },
+    });
+    assert.equal(searchPct.statusCode, 200);
+    const found = searchPct.json<{ products: Array<{ name: string }> }>().products;
+    assert.equal(found.length, 1);
+    assert.equal(found[0].name, "100% Whey");
   });
 });

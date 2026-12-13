@@ -123,5 +123,40 @@ describe("MCP server (/api/mcp)", () => {
     });
     const suggestText = suggest.json<{ result: { content: Array<{ text: string }> } }>().result.content[0].text;
     assert.ok(suggestText.includes("82.5kg x 8"));
+
+    // import_workouts defaults overwrite to false and skips existing days
+    const impSkip = await invokeHandler(mcpHandler, {
+      method: "POST",
+      query: { key: apiKey },
+      body: {
+        jsonrpc: "2.0",
+        id: 15,
+        method: "tools/call",
+        params: {
+          name: "import_workouts",
+          arguments: {
+            workouts: [
+              { date: "2026-09-01", title: "Replaced", note: "Squat\n- 100kg x 5" },
+              { date: "2026-09-02", title: "Legs", note: "Squat\n- 100kg x 5" },
+            ],
+          },
+        },
+      },
+    });
+    const impSkipText = impSkip.json<{ result: { content: Array<{ text: string }> } }>().result.content[0].text;
+    assert.ok(impSkipText.includes("1 new, 0 updated"));
+
+    // Original 2026-09-01 workout remains intact
+    const getOrig = await invokeHandler(mcpHandler, {
+      method: "POST",
+      query: { key: apiKey },
+      body: {
+        jsonrpc: "2.0",
+        id: 16,
+        method: "tools/call",
+        params: { name: "get_workout", arguments: { date: "2026-09-01" } },
+      },
+    });
+    assert.ok(getOrig.json<{ result: { content: Array<{ text: string }> } }>().result.content[0].text.includes("Bench Press"));
   });
 });

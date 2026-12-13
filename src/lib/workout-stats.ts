@@ -186,6 +186,17 @@ export async function loadSerializedWorkout(
   };
 }
 
+export const MAX_EXERCISES_PER_WORKOUT = 50;
+export const MAX_SETS_PER_EXERCISE = 50;
+
+export class WorkoutValidationError extends Error {
+  status = 422;
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkoutValidationError";
+  }
+}
+
 export interface UpsertWorkoutParams {
   date: string;
   title?: string;
@@ -209,6 +220,18 @@ export async function upsertWorkoutForDay(
   const { start, end } = dayBoundsInTz(date, timezone);
   const workoutUtcDate = zonedWallToUtc(date, "12:00:00.000", timezone).toISOString();
   const parsed = parseWorkoutNote(rawNote, defaultUnit);
+  if (parsed.exercises.length > MAX_EXERCISES_PER_WORKOUT) {
+    throw new WorkoutValidationError(
+      `Workout exceeds maximum of ${MAX_EXERCISES_PER_WORKOUT} exercises`,
+    );
+  }
+  for (const ex of parsed.exercises) {
+    if (ex.sets.length > MAX_SETS_PER_EXERCISE) {
+      throw new WorkoutValidationError(
+        `Exercise "${ex.name}" exceeds maximum of ${MAX_SETS_PER_EXERCISE} sets`,
+      );
+    }
+  }
   const resolvedTitle =
     parsed.title && parsed.title !== "Workout" ? parsed.title : title || "Workout";
   const now = new Date().toISOString();

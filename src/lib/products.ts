@@ -94,8 +94,14 @@ export async function upsertProduct(
   source: "manual" | "mcp" | "openfoodfacts" = "manual",
 ): Promise<{ product: SerializedProduct; created: boolean }> {
   const cleanBrand = input.brand?.trim() || null;
+  if (cleanBrand && cleanBrand.length > 200) {
+    throw new ProductServiceError("brand must be 200 characters or fewer", 422);
+  }
   const barcodeProvided = input.barcode !== undefined;
   const cleanBarcode = input.barcode === undefined ? undefined : input.barcode?.trim() || null;
+  if (cleanBarcode && cleanBarcode.length > 64) {
+    throw new ProductServiceError("barcode must be 64 characters or fewer", 422);
+  }
 
   const serving = normaliseServing(
     {

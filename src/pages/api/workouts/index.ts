@@ -7,6 +7,7 @@ import {
   getExerciseSummariesBatch,
   loadSerializedWorkout,
   upsertWorkoutForDay,
+  WorkoutValidationError,
 } from "@/lib/workout-stats";
 
 export default async function handler(
@@ -115,6 +116,10 @@ export default async function handler(
         res.status(200).json({ workout: savedWorkout, exerciseStats });
         return;
       } catch (error) {
+        if (error instanceof WorkoutValidationError) {
+          res.status(error.status).json({ error: error.message });
+          return;
+        }
         console.error("Error in workouts POST handler:", error);
         res.status(500).json({ error: "Internal Server Error" });
         return;

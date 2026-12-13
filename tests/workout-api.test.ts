@@ -123,4 +123,44 @@ describe("workout & exercise API", () => {
     });
     assert.equal(delRes.statusCode, 200);
   });
+
+  it("caps exercises/sets per workout and escapes LIKE wildcards in exercise search", async () => {
+    const tooManyExercises = Array.from({ length: 51 }, (_, i) => `Exercise ${i + 1}\n- 10kg x 5`).join("\n\n");
+    const exCapRes = await invokeHandler(workoutsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { date: "2026-09-02", rawNote: tooManyExercises },
+    });
+    assert.equal(exCapRes.statusCode, 422);
+
+    const tooManySets = `Bench Press\n${Array.from({ length: 51 }, () => "- 60kg x 5").join("\n")}`;
+    const setCapRes = await invokeHandler(workoutsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { date: "2026-09-02", rawNote: tooManySets },
+    });
+    assert.equal(setCapRes.statusCode, 422);
+
+    const save = await invokeHandler(workoutsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: {
+        date: "2026-09-03",
+        rawNote: "Bench Press\n- 80kg x 8\n\n100% Effort Squat\n- 100kg x 5",
+      },
+    });
+    assert.equal(save.statusCode, 200);
+
+    const searchPct = await invokeHandler(exercisesHandler, {
+      method: "GET",
+      query: { q: "%" },
+      headers: { cookie },
+    });
+    assert.equal(searchPct.statusCode, 200);
+    const customNames = searchPct
+      .json<{ exercises: Array<{ name: string; isCustom: boolean }> }>()
+      .exercises.filter((e) => e.isCustom)
+      .map((e) => e.name);
+    assert.deepEqual(customNames, ["100% Effort Squat"]);
+  });
 });

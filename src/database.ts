@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createDatabaseConnector } from "@aws-amplifygen3/db-js";
 import type BetterSqlite3 from "better-sqlite3";
-import { Kysely, PostgresDialect, SqliteDialect, type Dialect } from "kysely";
+import { Kysely, PostgresDialect, sql, SqliteDialect, type Dialect } from "kysely";
 import { Pool } from "pg";
 import type { DB } from "@/types/db";
 
@@ -15,6 +15,17 @@ const usePostgres = Boolean(
 
 export const dbType: "postgres" | "sqlite" = usePostgres ? "postgres" : "sqlite";
 export const likeOperator: "ilike" | "like" = usePostgres ? "ilike" : "like";
+
+export function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+export function likeContains(column: string, query: string) {
+  const pattern = `%${escapeLike(query)}%`;
+  return usePostgres
+    ? sql<boolean>`${sql.ref(column)} ilike ${pattern} escape '\\'`
+    : sql<boolean>`${sql.ref(column)} like ${pattern} escape '\\'`;
+}
 
 export function resolveSqlitePath(rawUrl = process.env.DATABASE_URL || "file:./dev.db"): string {
   if (rawUrl === ":memory:" || rawUrl === "file::memory:") {

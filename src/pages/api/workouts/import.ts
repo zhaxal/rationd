@@ -4,7 +4,7 @@ import { getAuthUser } from "@/lib/get-user";
 import { isValidCalendarDate, todayInTz } from "@/lib/time";
 import { isWeightUnit, type WeightUnit } from "@/lib/units";
 import { parseMultiWorkoutMarkdown, parseWorkoutNote } from "@/lib/workout-parser";
-import { upsertWorkoutForDay } from "@/lib/workout-stats";
+import { upsertWorkoutForDay, WorkoutValidationError } from "@/lib/workout-stats";
 
 export default async function handler(
   req: NextApiRequest,
@@ -138,6 +138,10 @@ export default async function handler(
     });
     return;
   } catch (error) {
+    if (error instanceof WorkoutValidationError) {
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
     console.error("Error in workouts/import handler:", error);
     res.status(500).json({ error: "Internal Server Error" });
     return;

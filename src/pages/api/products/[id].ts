@@ -59,10 +59,28 @@ export default async function handler(
           update.name = b.name.trim();
         }
         if (b.brand !== undefined) {
-          update.brand = b.brand === null ? null : String(b.brand).trim() || null;
+          if (b.brand === null) {
+            update.brand = null;
+          } else {
+            const trimmed = String(b.brand).trim();
+            if (trimmed.length > 200) {
+              res.status(422).json({ error: "brand must be 200 characters or fewer" });
+              return;
+            }
+            update.brand = trimmed || null;
+          }
         }
         if (b.barcode !== undefined) {
-          update.barcode = b.barcode === null ? null : String(b.barcode).trim() || null;
+          if (b.barcode === null) {
+            update.barcode = null;
+          } else {
+            const trimmed = String(b.barcode).trim();
+            if (trimmed.length > 64) {
+              res.status(422).json({ error: "barcode must be 64 characters or fewer" });
+              return;
+            }
+            update.barcode = trimmed || null;
+          }
         }
         if (b.basis !== undefined) {
           if (b.basis !== "100g" && b.basis !== "100ml") {

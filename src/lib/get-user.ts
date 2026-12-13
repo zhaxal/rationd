@@ -88,11 +88,13 @@ export const clientFailures = new RateLimiter(30, FIFTEEN_MINUTES);
 export const loginFailures = new RateLimiter(10, FIFTEEN_MINUTES);
 
 export function clientIp(req: IncomingMessage): string {
-  const xff = req.headers["x-forwarded-for"];
-  const raw = Array.isArray(xff) ? xff[xff.length - 1] : xff;
-  if (typeof raw === "string" && raw.trim()) {
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
+  if (process.env.TRUST_PROXY !== "false") {
+    const xff = req.headers["x-forwarded-for"];
+    const raw = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+    if (typeof raw === "string" && raw.trim()) {
+      const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
   }
   return req.socket?.remoteAddress || "unknown";
 }

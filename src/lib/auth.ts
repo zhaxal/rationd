@@ -53,6 +53,17 @@ export const auth = betterAuth({
     expiresIn: 60 * 60 * 24 * 30, // 30 days
     updateAge: 60 * 60 * 24,
   },
+  rateLimit: {
+    enabled: process.env.NODE_ENV === "production",
+    window: 15 * 60,
+    max: 100,
+    customRules: {
+      "/sign-in/email": { window: 15 * 60, max: 10 },
+      "/sign-up/email": { window: 15 * 60, max: 10 },
+      "/change-password": { window: 15 * 60, max: 10 },
+      "/change-email": { window: 15 * 60, max: 10 },
+    },
+  },
   user: {
     additionalFields: {
       api_key: { type: "string", required: false, input: false },
