@@ -18,6 +18,7 @@ export default function App({ Component, pageProps }: AppProps) {
           content="width=device-width, initial-scale=1, viewport-fit=cover"
         />
       </Head>
+      <div className="ios-top-blur-fix" aria-hidden="true" />
       <PageTransition>
         <Component {...pageProps} />
       </PageTransition>

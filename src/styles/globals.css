@@ -120,6 +120,22 @@ body::before {
   pointer-events: none;
 }
 
+/* Suppress iOS 26 Safari / standalone PWA automatic top gradient blur:
+   WebKit disables the progressive top blur when a fixed top element (>10px)
+   carries an explicit background-color; clipping to empty text keeps it invisible. */
+.ios-top-blur-fix {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11px;
+  z-index: 2147483647;
+  pointer-events: none;
+  background-color: var(--bg);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
 /* A full-height screen inside a body that is already inset. `min-h-screen` is
    100vh, which is the whole display including the safe areas — adding it to a
    padded body overflows by exactly the inset and leaves the page rocking. */
