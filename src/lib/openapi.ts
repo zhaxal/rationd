@@ -874,6 +874,102 @@ export function buildOpenApiDocument(baseUrl?: string) {
           responses: { "200": jsonResponse("Exercise history", { type: "object" }), "401": unauthorizedResp, "404": notFoundResp },
         },
       },
+      "/ai/settings": {
+        get: {
+          tags: ["AI"],
+          summary: "Get current user's BYOK AI provider configuration (never returns plaintext key)",
+          responses: {
+            "200": jsonResponse("AI settings", {
+              type: "object",
+              properties: {
+                configured: { type: "boolean" },
+                provider: { type: "string", enum: ["gemini", "openai", "anthropic", "openai_compatible"] },
+                model: { type: "string" },
+                baseUrl: { type: ["string", "null"] },
+                keyHint: { type: ["string", "null"] },
+                updatedAt: { type: ["string", "null"] },
+              },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
+        put: {
+          tags: ["AI"],
+          summary: "Save or update BYOK AI provider configuration and encrypted API key",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["provider", "model"],
+            properties: {
+              provider: { type: "string", enum: ["gemini", "openai", "anthropic", "openai_compatible"] },
+              model: { type: "string" },
+              baseUrl: { type: ["string", "null"] },
+              apiKey: { type: "string" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("Saved AI settings", { type: "object" }),
+            "401": unauthorizedResp,
+            "422": validationResp,
+          },
+        },
+        delete: {
+          tags: ["AI"],
+          summary: "Remove saved AI provider configuration and API key",
+          responses: {
+            "200": jsonResponse("Deleted", { type: "object", properties: { ok: { type: "boolean" } } }),
+            "401": unauthorizedResp,
+          },
+        },
+      },
+      "/ai/chat": {
+        post: {
+          tags: ["AI"],
+          summary: "Run an in-app AI assistant turn with MCP tools, web nutrition search, and photo support",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["messages"],
+            properties: {
+              currentDate: { type: "string", example: "2026-12-13" },
+              messages: {
+                type: "array",
+                items: {
+                  type: "object",
+                  required: ["role", "text"],
+                  properties: {
+                    role: { type: "string", enum: ["user", "assistant"] },
+                    text: { type: "string" },
+                    images: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        required: ["mimeType", "data"],
+                        properties: {
+                          mimeType: { type: "string" },
+                          data: { type: "string" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("AI response", {
+              type: "object",
+              properties: {
+                reply: { type: "string" },
+                toolCalls: { type: "array", items: { type: "object" } },
+                mutated: { type: "object" },
+              },
+            }),
+            "400": validationResp,
+            "401": unauthorizedResp,
+            "422": validationResp,
+            "429": { description: "Rate limited" },
+          },
+        },
+      },
     },
   };
 }

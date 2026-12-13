@@ -37,6 +37,7 @@ import {
 } from "@/lib/copied";
 import { ToastProvider, useToast } from "@/components/Toast";
 import BottomNav, { type Tab } from "@/components/BottomNav";
+import AiChatTab, { clearAiChatHistory } from "@/components/AiChatTab";
 import FoodTab, { type Meal } from "@/components/FoodTab";
 import SettingsTab from "@/components/SettingsTab";
 import ShortcutsModal from "@/components/ShortcutsModal";
@@ -91,7 +92,8 @@ function Dashboard() {
   // Tab and day live in the URL. Android back now walks the tab history instead
   // of exiting the installed app, and the assistant can link to a specific day.
   const tabParam = typeof router.query.tab === "string" ? router.query.tab : null;
-  const tab: Tab = tabParam === "workout" || tabParam === "settings" ? tabParam : "food";
+  const tab: Tab =
+    tabParam === "workout" || tabParam === "ai" || tabParam === "settings" ? tabParam : "food";
   const dParam = typeof router.query.d === "string" ? router.query.d : null;
   const currentDay = todayStr();
   // A day navigator that cannot show its selected day is worse than no
@@ -551,7 +553,7 @@ function Dashboard() {
               setTrendsError(e instanceof Error ? e.message : "Could not load trends");
             });
         }
-      } else if (tab === "workout") {
+      } else if (tab === "workout" || tab === "ai") {
         const { goals: g } = await api.getGoals();
         setGoals(g);
       } else {
@@ -872,6 +874,7 @@ function Dashboard() {
     clearFoodDrafts();
     clearWorkoutSessionCache();
     clearAllWorkoutDrafts();
+    clearAiChatHistory();
     dayCacheRef.current.clear();
     try {
       await api.logout();
@@ -988,6 +991,30 @@ function Dashboard() {
             />
           </div>
         </>
+      )}
+
+      {tab === "ai" && (
+        <AiChatTab
+          userId={userId}
+          date={date}
+          onOpenSettings={() => goTab("settings")}
+          onMutated={(flags) => {
+            if (flags.food) {
+              void loadDay(date);
+              void refreshQuickAdd();
+              void loadStrip(stripEnd);
+            }
+            if (flags.workout) {
+              setWorkoutRefreshKey((k) => k + 1);
+            }
+            if (flags.goals) {
+              void api.getGoals().then(({ goals: g }) => setGoals(g)).catch(() => {});
+            }
+            if (flags.weight) {
+              void api.listWeight().then(({ logs }) => setWeightLogs(logs)).catch(() => {});
+            }
+          }}
+        />
       )}
 
       {tab === "settings" && (

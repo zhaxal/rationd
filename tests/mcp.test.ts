@@ -30,7 +30,7 @@ describe("MCP server (/api/mcp)", () => {
       method: "POST",
       body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
     });
-    assert.equal(toolsRes.json<{ result: { tools: unknown[] } }>().result.tools.length, 22);
+    assert.equal(toolsRes.json<{ result: { tools: unknown[] } }>().result.tools.length, 23);
 
     const resList = await invokeHandler(mcpHandler, {
       method: "POST",

@@ -1,8 +1,8 @@
 "use client";
 
-import { Utensils, Dumbbell, Settings2, type LucideIcon } from "lucide-react";
+import { Utensils, Dumbbell, Sparkles, Settings2, type LucideIcon } from "lucide-react";
 
-export type Tab = "food" | "workout" | "settings";
+export type Tab = "food" | "workout" | "ai" | "settings";
 
 /*
  * Lucide, bundled through npm rather than fetched from a CDN — the self-hosting
@@ -14,6 +14,8 @@ const TABS: { id: Tab; label: string; Icon: LucideIcon }[] = [
   { id: "food", label: "Food", Icon: Utensils },
   // Dumbbell for the gym / workout tracker
   { id: "workout", label: "Workout", Icon: Dumbbell },
+  // In-app AI assistant
+  { id: "ai", label: "AI", Icon: Sparkles },
   // Sliders rather than a gear
   { id: "settings", label: "Settings", Icon: Settings2 },
 ];

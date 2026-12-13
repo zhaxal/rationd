@@ -5,6 +5,7 @@ import Link from "next/link";
 import { UploadCloud } from "lucide-react";
 import type { Goals } from "@/lib/api-client";
 import ThemeToggle from "@/components/ThemeToggle";
+import AiSettingsCard from "@/components/AiSettingsCard";
 import GoalsCard from "@/components/GoalsCard";
 import ProductsCard from "@/components/ProductsCard";
 import PasswordCard from "@/components/PasswordCard";
@@ -75,6 +76,8 @@ export default function SettingsTab({
         latestWeight={latestWeight}
         onGoalsChange={setGoals}
       />
+
+      <AiSettingsCard />
 
       {/* AI Assistant / MCP connector */}
       <section className="panel mt-2 p-3">

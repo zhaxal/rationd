@@ -1,3 +1,4 @@
+import { type AiProvider } from "./ai-models";
 import { type MuscleRegionId } from "./muscle-regions";
 import { type QuantityUnit, type ServingUnit, type WeightUnit } from "./units";
 // Thin fetch wrapper for the browser UI. Relies on the httpOnly auth cookie
@@ -455,7 +456,66 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+
+  getAiSettings: () => request<AiSettingsResponse>("/api/ai/settings"),
+  saveAiSettings: (data: {
+    provider: AiProvider;
+    model: string;
+    baseUrl?: string | null;
+    apiKey?: string;
+  }) =>
+    request<AiSettingsResponse>("/api/ai/settings", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  deleteAiSettings: () => request<{ ok: boolean }>("/api/ai/settings", { method: "DELETE" }),
+  sendAiChat: (data: { messages: AiChatMessage[]; currentDate?: string }) =>
+    request<AiChatResponse>("/api/ai/chat", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
 };
+
+export type { AiProvider };
+
+export interface AiSettingsResponse {
+  configured: boolean;
+  provider: AiProvider;
+  model: string;
+  baseUrl: string | null;
+  keyHint: string | null;
+  updatedAt: string | null;
+}
+
+export interface AiChatImage {
+  mimeType: string;
+  data: string;
+}
+
+export interface AiChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  images?: AiChatImage[];
+}
+
+export interface AiToolCallSummary {
+  name: string;
+  ok: boolean;
+  summary: string;
+}
+
+export interface AiMutatedFlags {
+  food: boolean;
+  workout: boolean;
+  goals: boolean;
+  weight: boolean;
+}
+
+export interface AiChatResponse {
+  reply: string;
+  toolCalls: AiToolCallSummary[];
+  mutated: AiMutatedFlags;
+}
 
 export interface ClientWorkoutSet {
   id: string;

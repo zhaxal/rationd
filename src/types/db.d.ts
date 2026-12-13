@@ -25,6 +25,16 @@ export interface Account {
   userId: string;
 }
 
+export interface AiSettings {
+  api_key_enc: string;
+  base_url: string | null;
+  key_hint: string;
+  model: string;
+  provider: string;
+  updated_at: string;
+  user_id: string;
+}
+
 export interface Exercise {
   created_at: string;
   id: string;
@@ -187,6 +197,7 @@ export interface WorkoutSet {
 
 export interface DB {
   account: Account;
+  ai_settings: AiSettings;
   exercise: Exercise;
   favorite: Favorite;
   food_entry: FoodEntry;

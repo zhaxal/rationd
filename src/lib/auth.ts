@@ -16,7 +16,7 @@ function resolveTrustedOrigins(): string[] | undefined {
   return origins.length > 0 ? Array.from(new Set(origins)) : undefined;
 }
 
-function resolveAuthSecret(): string {
+export function resolveAuthSecret(): string {
   const secret = process.env.BETTER_AUTH_SECRET || process.env.JWT_SECRET;
   if (secret && secret.trim().length > 0) {
     return secret;

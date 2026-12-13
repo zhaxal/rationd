@@ -442,6 +442,29 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: "draft_workout_from_previous",
+    description:
+      "Create a workout day for today (or a given date) prefilled with exercises from the most recent matching workout and each exercise's previous weights/reps in // comments for progressive overload.",
+    inputSchema: {
+      type: "object",
+      required: ["routine"],
+      properties: {
+        routine: {
+          type: "string",
+          description: "Routine title or partial name to match, e.g. 'Upper Day', 'Push Day', 'Legs'.",
+        },
+        date: {
+          type: "string",
+          description: "Target date YYYY-MM-DD (defaults to today in user timezone).",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "Whether to overwrite an existing workout on the target date (default: false).",
+        },
+      },
+    },
+  },
 ];
 
 export const RESOURCES = [
@@ -477,7 +500,7 @@ export const RESOURCES = [
   },
 ];
 
-const INSTRUCTIONS = `rationd MCP Server — Instructions for AI Assistants:
+export const SERVER_INSTRUCTIONS = `rationd MCP Server — Instructions for AI Assistants:
 
 1. AUTOMATICALLY SAVE SCANNED NUTRITION TABLES & LABELS:
 - Whenever the user photos, shares, or provides a nutrition facts table or product label:
@@ -500,9 +523,12 @@ const INSTRUCTIONS = `rationd MCP Server — Instructions for AI Assistants:
 - diet://today/summary, diet://today/entries, diet://catalog/products, diet://user/goals, diet://weight/recent.
 
 5. LOGGING WORKOUTS (GYM):
+- Use 'draft_workout_from_previous' when the user wants to set up a workout day with their previous matching session's weights/reps in // comments for progressive overload.
 - Use 'log_workout' for a single day's session.
 - For bulk history, use 'import_workouts' with dryRun: true first.
 - Use 'suggest_next_workout', 'get_exercise_history', 'get_workout', 'get_workout_summary', and 'get_workout_progress'.`;
+
+const INSTRUCTIONS = SERVER_INSTRUCTIONS;
 
 // ── Manual argument validation helpers (no Zod) ───────────────────────────
 
@@ -1663,6 +1689,75 @@ export async function callTool(
       }));
 
       return formatWorkoutNote({ title: prev.title, exercises: suggestedExercises });
+    }
+
+    case "draft_workout_from_previous": {
+      const routine = nonEmptyStr(rawArgs.routine, "routine", 200);
+      const targetDate = optCalendarDate(rawArgs.date) ?? todayInTz(tz);
+      const overwrite = rawArgs.overwrite === true;
+
+      const prevRow = await db
+        .selectFrom("workout")
+        .select("id")
+        .where("user_id", "=", userId)
+        .where(likeContains("title", routine))
+        .orderBy("date", "desc")
+        .executeTakeFirst();
+
+      const prev = prevRow ? await loadSerializedWorkout(db, prevRow.id) : null;
+      if (!prev || prev.exercises.length === 0) {
+        const recentRows = await db
+          .selectFrom("workout")
+          .select(["title", "date"])
+          .where("user_id", "=", userId)
+          .orderBy("date", "desc")
+          .limit(5)
+          .execute();
+        const recentList = recentRows
+          .map((r) => `${r.title} (${localDateInTz(r.date, tz)})`)
+          .join(", ");
+        return recentList
+          ? `No previous workout matching "${routine}" was found. Recent workouts: ${recentList}.`
+          : `No previous workout matching "${routine}" was found in your workout history.`;
+      }
+
+      const prevDate = localDateInTz(prev.date, tz);
+      const noteLines: string[] = [`# ${prev.title}`, ""];
+      for (const we of prev.exercises) {
+        noteLines.push(we.exercise.name);
+        if (we.sets.length > 0) {
+          const prevSets = we.sets
+            .map((s) => formatSetSummary(s, userUnit, { weightIsKg: true, includeTags: true }))
+            .join(", ");
+          noteLines.push(`// prev (${prevDate}): ${prevSets}`);
+        }
+        noteLines.push("");
+      }
+      const rawNote = noteLines.join("\n").trimEnd();
+
+      let result: Awaited<ReturnType<typeof upsertWorkoutForDay>>;
+      try {
+        result = await db.transaction().execute((trx) =>
+          upsertWorkoutForDay(trx, userId, {
+            date: targetDate,
+            title: prev.title,
+            rawNote,
+            source: "mcp",
+            timezone: tz,
+            defaultUnit: userUnit,
+            overwrite,
+          }),
+        );
+      } catch (err) {
+        if (err instanceof WorkoutValidationError) throw new ToolError(err.message);
+        throw err;
+      }
+
+      if (result.status === "skipped") {
+        return `A workout already exists for ${targetDate}. Pass overwrite: true if you want to replace it.\n\nDrafted note:\n${rawNote}`;
+      }
+
+      return `Drafted "${prev.title}" for ${targetDate} with previous weights from ${prevDate} in comments:\n\n${rawNote}`;
     }
 
     case "import_workouts": {
