@@ -254,7 +254,7 @@ export default function AiSettingsCard() {
                 onChange={(e) => setModel(e.target.value)}
                 placeholder={
                   provider === "openai_compatible"
-                    ? "e.g. google/gemini-3-flash-preview"
+                    ? "e.g. google/gemini-4-hydrogen"
                     : "Enter model ID"
                 }
                 className="field mt-1 w-full"

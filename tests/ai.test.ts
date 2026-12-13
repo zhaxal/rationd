@@ -89,7 +89,7 @@ describe("in-app BYOK AI assistant", () => {
       headers: { cookie },
       body: {
         provider: "gemini",
-        model: "gemini-2.5-flash",
+        model: "gemini-4-hydrogen",
         apiKey: "AIzaSyMyRealSecret9999",
       },
     });
@@ -112,11 +112,11 @@ describe("in-app BYOK AI assistant", () => {
       headers: { cookie },
       body: {
         provider: "gemini",
-        model: "gemini-2.5-pro",
+        model: "gemini-4-neon",
       },
     });
     assert.equal(put2.statusCode, 200);
-    assert.equal(put2.json<{ model: string; keyHint: string }>().model, "gemini-2.5-pro");
+    assert.equal(put2.json<{ model: string; keyHint: string }>().model, "gemini-4-neon");
     assert.equal(put2.json<{ keyHint: string }>().keyHint, "…9999");
 
     const del = await invokeHandler(aiSettingsHandler, {
@@ -195,7 +195,7 @@ describe("in-app BYOK AI assistant", () => {
       headers: { cookie },
       body: {
         provider: "gemini",
-        model: "gemini-2.5-flash",
+        model: "gemini-4-hydrogen",
         apiKey: "AIzaSyMockedGeminiKey",
       },
     });
@@ -296,7 +296,7 @@ describe("in-app BYOK AI assistant", () => {
       headers: { cookie },
       body: {
         provider: "gemini",
-        model: "gemini-flash-latest",
+        model: "gemini-4-hydrogen",
         apiKey: "AIzaSySavedKeyForList",
       },
     });
@@ -312,8 +312,9 @@ describe("in-app BYOK AI assistant", () => {
       return new Response(
         JSON.stringify({
           models: [
-            { name: "models/gemini-3-flash-preview", supportedGenerationMethods: ["generateContent"] },
-            { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-4-hydrogen", supportedGenerationMethods: ["generateContent"] },
             { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
           ],
         }),
@@ -329,8 +330,9 @@ describe("in-app BYOK AI assistant", () => {
       });
       assert.equal(res.statusCode, 200);
       assert.deepEqual(res.json<{ models: string[] }>().models, [
-        "gemini-3-flash-preview",
-        "gemini-flash-latest",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
       ]);
     } finally {
       globalThis.fetch = originalFetch;

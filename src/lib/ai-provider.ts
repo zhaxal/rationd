@@ -927,6 +927,27 @@ export async function runAiChat(params: {
 const OPENAI_NON_CHAT_RE =
   /(embedding|whisper|tts-|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci)/i;
 
+function extractModelVersion(id: string): [number, number] {
+  const m = /(?:^|[-/])(\d+)(?:\.(\d+)|-(\d+))?/.exec(id);
+  if (!m) return [0, 0];
+  const major = Number.parseInt(m[1], 10);
+  const minor = m[2] ? Number.parseInt(m[2], 10) : m[3] ? Number.parseInt(m[3], 10) : 0;
+  return [Number.isNaN(major) ? 0 : major, Number.isNaN(minor) ? 0 : minor];
+}
+
+function compareModelsNewestFirst(a: string, b: string, preferredPrefix?: string): number {
+  if (preferredPrefix) {
+    const aPref = a.startsWith(preferredPrefix) ? 0 : 1;
+    const bPref = b.startsWith(preferredPrefix) ? 0 : 1;
+    if (aPref !== bPref) return aPref - bPref;
+  }
+  const [aMaj, aMin] = extractModelVersion(a);
+  const [bMaj, bMin] = extractModelVersion(b);
+  if (bMaj !== aMaj) return bMaj - aMaj;
+  if (bMin !== aMin) return bMin - aMin;
+  return a.localeCompare(b);
+}
+
 export async function listProviderModels(config: {
   provider: AiProvider;
   apiKey: string;
@@ -963,12 +984,7 @@ export async function listProviderModels(config: {
       }
       ids.add(m.name.replace(/^models\//, ""));
     }
-    return [...ids].sort((a, b) => {
-      const aGem = a.startsWith("gemini-") ? 0 : 1;
-      const bGem = b.startsWith("gemini-") ? 0 : 1;
-      if (aGem !== bGem) return aGem - bGem;
-      return a.localeCompare(b);
-    });
+    return [...ids].sort((a, b) => compareModelsNewestFirst(a, b, "gemini-"));
   }
 
   if (config.provider === "anthropic") {
@@ -1025,5 +1041,7 @@ export async function listProviderModels(config: {
     }
     ids.add(m.id);
   }
-  return [...ids].sort((a, b) => a.localeCompare(b));
+  return [...ids].sort((a, b) =>
+    compareModelsNewestFirst(a, b, config.provider === "openai" ? "gpt-" : undefined),
+  );
 }
