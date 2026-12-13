@@ -909,12 +909,12 @@ function Dashboard() {
   // ready tree below uses — nav, width, padding, so nothing shifts) settles
   // into the real page instead of the account fetch resolving as a hard cut.
   const content = !ready ? (
-    <div className="mx-auto max-w-2xl px-3 pb-32 pt-3">
+    <div className={`mx-auto max-w-2xl px-3 pt-3 ${tab === "ai" ? "pb-24" : "pb-32"}`}>
       <DashboardSkeleton date={date} />
       <BottomNav active={tab} onChange={goTab} />
     </div>
   ) : (
-    <div className="mx-auto max-w-2xl px-3 pb-32 pt-3">
+    <div className={`mx-auto max-w-2xl px-3 pt-3 ${tab === "ai" ? "pb-24" : "pb-32"}`}>
       <div className="motion-view">
       <CrossFade transitionKey={tab} classPrefix="motion-tab-fade" timeoutMs={280}>
       {tab === "food" && (

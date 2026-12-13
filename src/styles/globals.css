@@ -77,6 +77,10 @@
   color-scheme: dark;
 }
 
+html {
+  background: var(--bg);
+}
+
 html,
 body,
 #__next {
@@ -100,6 +104,20 @@ body {
   padding-bottom: env(safe-area-inset-bottom);
   padding-left: env(safe-area-inset-left);
   padding-right: env(safe-area-inset-right);
+}
+
+/* Keep the iOS PWA status-bar / notch inset a solid --bg strip so scrolled
+   content never passes behind it and triggers Safari's top gradient blur. */
+body::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: env(safe-area-inset-top);
+  background: var(--bg);
+  z-index: 45;
+  pointer-events: none;
 }
 
 /* A full-height screen inside a body that is already inset. `min-h-screen` is
