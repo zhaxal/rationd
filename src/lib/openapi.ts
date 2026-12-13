@@ -970,6 +970,30 @@ export function buildOpenApiDocument(baseUrl?: string) {
           },
         },
       },
+      "/ai/models": {
+        post: {
+          tags: ["AI"],
+          summary: "Fetch available models from the configured or supplied AI provider",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["provider"],
+            properties: {
+              provider: { type: "string", enum: ["gemini", "openai", "anthropic", "openai_compatible"] },
+              baseUrl: { type: ["string", "null"] },
+              apiKey: { type: "string" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("Available model IDs", {
+              type: "object",
+              properties: { models: { type: "array", items: { type: "string" } } },
+            }),
+            "401": unauthorizedResp,
+            "422": validationResp,
+            "429": { description: "Rate limited" },
+          },
+        },
+      },
     },
   };
 }

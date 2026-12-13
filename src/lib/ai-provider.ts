@@ -923,3 +923,107 @@ export async function runAiChat(params: {
 
   return { reply, toolCalls, mutated };
 }
+
+const OPENAI_NON_CHAT_RE =
+  /(embedding|whisper|tts-|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci)/i;
+
+export async function listProviderModels(config: {
+  provider: AiProvider;
+  apiKey: string;
+  baseUrl: string | null;
+}): Promise<string[]> {
+  if (config.provider === "gemini") {
+    const res = await fetchWithTimeout(
+      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+      {
+        method: "GET",
+        headers: {
+          "x-goog-api-key": config.apiKey,
+        },
+      },
+      config.apiKey,
+    );
+    if (!res.ok) {
+      await parseProviderError(res, "Gemini", config.apiKey);
+    }
+    const data = (await res.json()) as {
+      models?: Array<{
+        name?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+    const ids = new Set<string>();
+    for (const m of data.models ?? []) {
+      if (!m.name) continue;
+      if (
+        Array.isArray(m.supportedGenerationMethods) &&
+        !m.supportedGenerationMethods.includes("generateContent")
+      ) {
+        continue;
+      }
+      ids.add(m.name.replace(/^models\//, ""));
+    }
+    return [...ids].sort((a, b) => {
+      const aGem = a.startsWith("gemini-") ? 0 : 1;
+      const bGem = b.startsWith("gemini-") ? 0 : 1;
+      if (aGem !== bGem) return aGem - bGem;
+      return a.localeCompare(b);
+    });
+  }
+
+  if (config.provider === "anthropic") {
+    const res = await fetchWithTimeout(
+      "https://api.anthropic.com/v1/models?limit=100",
+      {
+        method: "GET",
+        headers: {
+          "x-api-key": config.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+      },
+      config.apiKey,
+    );
+    if (!res.ok) {
+      await parseProviderError(res, "Anthropic", config.apiKey);
+    }
+    const data = (await res.json()) as {
+      data?: Array<{ id?: string }>;
+    };
+    const ids = new Set<string>();
+    for (const m of data.data ?? []) {
+      if (m.id) ids.add(m.id);
+    }
+    return [...ids];
+  }
+
+  const base = config.baseUrl ? validateBaseUrl(config.baseUrl) : "https://api.openai.com/v1";
+  const res = await fetchWithTimeout(
+    `${base}/models`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+    },
+    config.apiKey,
+  );
+  if (!res.ok) {
+    await parseProviderError(
+      res,
+      config.provider === "openai" ? "OpenAI" : "Provider",
+      config.apiKey,
+    );
+  }
+  const data = (await res.json()) as {
+    data?: Array<{ id?: string }>;
+  };
+  const ids = new Set<string>();
+  for (const m of data.data ?? []) {
+    if (!m.id) continue;
+    if (config.provider === "openai" && OPENAI_NON_CHAT_RE.test(m.id)) {
+      continue;
+    }
+    ids.add(m.id);
+  }
+  return [...ids].sort((a, b) => a.localeCompare(b));
+}

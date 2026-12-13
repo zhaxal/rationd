@@ -15,16 +15,28 @@ export const PROVIDER_LABELS: Record<AiProvider, string> = {
 };
 
 export const DEFAULT_MODELS: Record<AiProvider, string> = {
-  gemini: "gemini-2.5-flash",
-  openai: "gpt-4.1-mini",
-  anthropic: "claude-sonnet-4-5-20250929",
+  gemini: "gemini-flash-latest",
+  openai: "gpt-5",
+  anthropic: "claude-sonnet-5-5",
   openai_compatible: "",
 };
 
 export const PRESET_MODELS: Record<AiProvider, string[]> = {
-  gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
-  openai: ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o"],
-  anthropic: ["claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001"],
+  gemini: [
+    "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+  ],
+  openai: ["gpt-5.2", "gpt-5", "gpt-5-mini", "gpt-4.1-mini"],
+  anthropic: [
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-opus-5-5",
+    "claude-sonnet-4-6",
+  ],
   openai_compatible: [],
 };
 

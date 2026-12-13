@@ -8,6 +8,7 @@ import {
   validateBaseUrl,
 } from "../src/lib/ai-provider";
 import aiChatHandler from "../src/pages/api/ai/chat";
+import aiModelsHandler from "../src/pages/api/ai/models";
 import aiSettingsHandler from "../src/pages/api/ai/settings";
 import mcpHandler from "../src/pages/api/mcp";
 import workoutsHandler from "../src/pages/api/workouts/index";
@@ -284,6 +285,53 @@ describe("in-app BYOK AI assistant", () => {
       assert.equal(entries.length, 1);
       assert.equal(entries[0].name, "Greek Yogurt Bowl");
       assert.equal(entries[0].calories, 250);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("fetches available models from provider using saved encrypted key", async () => {
+    await invokeHandler(aiSettingsHandler, {
+      method: "PUT",
+      headers: { cookie },
+      body: {
+        provider: "gemini",
+        model: "gemini-flash-latest",
+        apiKey: "AIzaSySavedKeyForList",
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      assert.equal(
+        String(input),
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+      );
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("x-goog-api-key"), "AIzaSySavedKeyForList");
+      return new Response(
+        JSON.stringify({
+          models: [
+            { name: "models/gemini-3-flash-preview", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await invokeHandler(aiModelsHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: { provider: "gemini" },
+      });
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(res.json<{ models: string[] }>().models, [
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
     }

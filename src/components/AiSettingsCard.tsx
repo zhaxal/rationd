@@ -24,6 +24,8 @@ export default function AiSettingsCard() {
   const [keyHint, setKeyHint] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -51,6 +53,7 @@ export default function AiSettingsCard() {
 
   function onProviderChange(next: AiProvider) {
     setProvider(next);
+    setFetchedModels([]);
     setError(null);
     const presets = PRESET_MODELS[next] ?? [];
     if (presets.length > 0) {
@@ -112,6 +115,7 @@ export default function AiSettingsCard() {
       setApiKey("");
       setProvider("gemini");
       setModel(DEFAULT_MODELS.gemini);
+      setFetchedModels([]);
       setCustomModel(false);
       setBaseUrl("");
       toast("AI API key removed", "info");
@@ -122,7 +126,44 @@ export default function AiSettingsCard() {
     }
   }
 
+  async function onFetchModels() {
+    setError(null);
+    if (provider === "openai_compatible" && !baseUrl.trim()) {
+      setError("Enter Base URL first");
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const res = await api.listAiModels({
+        provider,
+        baseUrl: provider === "openai_compatible" ? baseUrl.trim() : null,
+        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      });
+      setFetchedModels(res.models);
+      if (res.models.length > 0) {
+        setCustomModel(false);
+        if (!model.trim()) {
+          setModel(res.models[0]);
+        }
+        toast(`Loaded ${res.models.length} model${res.models.length === 1 ? "" : "s"}`, "info");
+      } else {
+        toast("Provider returned no models", "info");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not fetch models");
+    } finally {
+      setFetchingModels(false);
+    }
+  }
+
   const presets = PRESET_MODELS[provider] ?? [];
+  const modelOptions = Array.from(
+    new Set([
+      ...fetchedModels,
+      ...presets,
+      ...(model.trim() && !customModel ? [model.trim()] : []),
+    ]),
+  );
 
   return (
     <section className="panel mt-2 p-3">
@@ -164,32 +205,42 @@ export default function AiSettingsCard() {
           </div>
 
           <div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="ai-model"
                 className="block text-2xs uppercase tracking-wider text-ink-faint"
               >
                 Model
               </label>
-              {presets.length > 0 && (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setCustomModel((v) => !v)}
-                  className="text-2xs text-ink-faint hover:text-ink"
+                  onClick={() => void onFetchModels()}
+                  disabled={loading || saving || fetchingModels}
+                  className="text-2xs text-ink-faint hover:text-ink disabled:opacity-50"
                 >
-                  {customModel ? "Use preset" : "Custom"}
+                  {fetchingModels ? "Fetching…" : "Fetch models"}
                 </button>
-              )}
+                {modelOptions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomModel((v) => !v)}
+                    className="text-2xs text-ink-faint hover:text-ink"
+                  >
+                    {customModel ? "Use list" : "Custom"}
+                  </button>
+                )}
+              </div>
             </div>
-            {presets.length > 0 && !customModel ? (
+            {modelOptions.length > 0 && !customModel ? (
               <Select
                 id="ai-model"
-                value={presets.includes(model) ? model : presets[0]}
+                value={modelOptions.includes(model) ? model : modelOptions[0]}
                 onChange={(e) => setModel(e.target.value)}
                 wrapClassName="mt-1 block"
                 disabled={loading || saving}
               >
-                {presets.map((m) => (
+                {modelOptions.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
@@ -203,7 +254,7 @@ export default function AiSettingsCard() {
                 onChange={(e) => setModel(e.target.value)}
                 placeholder={
                   provider === "openai_compatible"
-                    ? "e.g. google/gemini-2.5-flash"
+                    ? "e.g. google/gemini-3-flash-preview"
                     : "Enter model ID"
                 }
                 className="field mt-1 w-full"

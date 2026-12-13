@@ -469,6 +469,11 @@ export const api = {
       body: JSON.stringify(data),
     }),
   deleteAiSettings: () => request<{ ok: boolean }>("/api/ai/settings", { method: "DELETE" }),
+  listAiModels: (data: { provider: AiProvider; baseUrl?: string | null; apiKey?: string }) =>
+    request<{ models: string[] }>("/api/ai/models", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   sendAiChat: (data: { messages: AiChatMessage[]; currentDate?: string }) =>
     request<AiChatResponse>("/api/ai/chat", {
       method: "POST",
