@@ -1,7 +1,7 @@
 "use client";
 
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { memo } from "react";
+import { Streamdown, type Components } from "streamdown";
 
 const SAFE_URL_RE = /^(https?:\/\/|mailto:)/i;
 
@@ -154,12 +154,27 @@ const markdownComponents: Components = {
   },
 };
 
-export default function ChatMarkdown({ text }: { text: string }) {
+function ChatMarkdownImpl({
+  text,
+  isAnimating = false,
+}: {
+  text: string;
+  isAnimating?: boolean;
+}) {
   return (
     <div className="space-y-2 text-sm leading-relaxed text-ink">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      <Streamdown
+        components={markdownComponents}
+        controls={false}
+        isAnimating={isAnimating}
+        mode={isAnimating ? "streaming" : "static"}
+        linkSafety={{ enabled: false }}
+      >
         {text}
-      </ReactMarkdown>
+      </Streamdown>
     </div>
   );
 }
+
+const ChatMarkdown = memo(ChatMarkdownImpl);
+export default ChatMarkdown;

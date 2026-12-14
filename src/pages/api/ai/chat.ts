@@ -1,13 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import { pipeUIMessageStreamToResponse, type UIMessage } from "ai";
 import { db } from "@/database";
 import { decryptSecret } from "@/lib/ai-crypto";
 import {
   AiConfigError,
   AiProviderError,
+  createAiChatStream,
   isAiProvider,
-  runAiChat,
-  type AiChatImage,
-  type AiChatMessage,
 } from "@/lib/ai-provider";
 import { getAuthUser, RateLimiter } from "@/lib/get-user";
 import { isValidCalendarDate } from "@/lib/time";
@@ -30,9 +29,87 @@ const ALLOWED_IMAGE_MIME = new Set([
 const MAX_MESSAGES = 20;
 const MAX_TEXT_LEN = 20_000;
 const MAX_IMAGES_PER_MESSAGE = 4;
-const MAX_TOTAL_IMAGE_B64 = 6_000_000;
+const MAX_TOTAL_IMAGE_CHARS = 6_000_000;
 
 const aiChatLimiter = new RateLimiter(30, 15 * 60 * 1000);
+
+function validateUiMessages(rawMessages: unknown): { ok: true; messages: UIMessage[] } | { ok: false; status: number; error: string } {
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    return {
+      ok: false,
+      status: 422,
+      error: `messages must be a non-empty array`,
+    };
+  }
+
+  // Keep only the last MAX_MESSAGES turns to stay within context/payload bounds
+  const sliced = rawMessages.slice(-MAX_MESSAGES);
+  let totalImageChars = 0;
+  const validated: UIMessage[] = [];
+
+  for (const rawMsg of sliced) {
+    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+      return { ok: false, status: 422, error: "Each message must be an object" };
+    }
+    const m = rawMsg as Record<string, unknown>;
+    if (m.role !== "user" && m.role !== "assistant") {
+      return { ok: false, status: 422, error: "Each message role must be user or assistant" };
+    }
+    if (!Array.isArray(m.parts)) {
+      return { ok: false, status: 422, error: "Each message must have a parts array" };
+    }
+
+    let textLen = 0;
+    let imageCount = 0;
+
+    for (const part of m.parts) {
+      if (!part || typeof part !== "object" || Array.isArray(part)) {
+        return { ok: false, status: 422, error: "Invalid message part" };
+      }
+      const p = part as Record<string, unknown>;
+      if (p.type === "text") {
+        if (typeof p.text !== "string") {
+          return { ok: false, status: 422, error: "Text part must contain a string" };
+        }
+        textLen += p.text.length;
+        if (textLen > MAX_TEXT_LEN) {
+          return {
+            ok: false,
+            status: 422,
+            error: `Each message text must be up to ${MAX_TEXT_LEN} characters`,
+          };
+        }
+      } else if (p.type === "file") {
+        imageCount += 1;
+        if (imageCount > MAX_IMAGES_PER_MESSAGE) {
+          return {
+            ok: false,
+            status: 422,
+            error: `At most ${MAX_IMAGES_PER_MESSAGE} images per message`,
+          };
+        }
+        if (typeof p.mediaType !== "string" || !ALLOWED_IMAGE_MIME.has(p.mediaType)) {
+          return { ok: false, status: 422, error: "Unsupported image mediaType" };
+        }
+        if (typeof p.url !== "string" || !p.url.startsWith("data:")) {
+          return { ok: false, status: 422, error: "Image attachment must be a data URL" };
+        }
+        totalImageChars += p.url.length;
+        if (totalImageChars > MAX_TOTAL_IMAGE_CHARS) {
+          return {
+            ok: false,
+            status: 413,
+            error: "Total image attachment size exceeds limit",
+          };
+        }
+      }
+    }
+
+    validated.push(rawMsg as UIMessage);
+  }
+
+  return { ok: true, messages: validated };
+}
 
 export default async function handler(
   req: NextApiRequest,
@@ -78,76 +155,10 @@ export default async function handler(
     }
     const b = body as Record<string, unknown>;
 
-    if (!Array.isArray(b.messages) || b.messages.length === 0 || b.messages.length > MAX_MESSAGES) {
-      res.status(422).json({
-        error: `messages must be an array of 1 to ${MAX_MESSAGES} messages`,
-      });
+    const checked = validateUiMessages(b.messages);
+    if (!checked.ok) {
+      res.status(checked.status).json({ error: checked.error });
       return;
-    }
-
-    let totalImageChars = 0;
-    const messages: AiChatMessage[] = [];
-
-    for (const rawMsg of b.messages) {
-      if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
-        res.status(422).json({ error: "Each message must be an object" });
-        return;
-      }
-      const m = rawMsg as Record<string, unknown>;
-      if (m.role !== "user" && m.role !== "assistant") {
-        res.status(422).json({ error: "Each message role must be user or assistant" });
-        return;
-      }
-      if (typeof m.text !== "string" || m.text.length > MAX_TEXT_LEN) {
-        res.status(422).json({
-          error: `Each message text must be a string up to ${MAX_TEXT_LEN} characters`,
-        });
-        return;
-      }
-
-      let images: AiChatImage[] | undefined;
-      if (m.images !== undefined) {
-        if (!Array.isArray(m.images) || m.images.length > MAX_IMAGES_PER_MESSAGE) {
-          res.status(422).json({
-            error: `At most ${MAX_IMAGES_PER_MESSAGE} images per message`,
-          });
-          return;
-        }
-        images = [];
-        for (const rawImg of m.images) {
-          if (!rawImg || typeof rawImg !== "object" || Array.isArray(rawImg)) {
-            res.status(422).json({ error: "Invalid image attachment" });
-            return;
-          }
-          const img = rawImg as Record<string, unknown>;
-          if (typeof img.mimeType !== "string" || !ALLOWED_IMAGE_MIME.has(img.mimeType)) {
-            res.status(422).json({ error: "Unsupported image mimeType" });
-            return;
-          }
-          if (typeof img.data !== "string" || !img.data.trim()) {
-            res.status(422).json({ error: "Image data must be a non-empty base64 string" });
-            return;
-          }
-          const cleanB64 = img.data.replace(/^data:[^;]+;base64,/, "").trim();
-          totalImageChars += cleanB64.length;
-          if (totalImageChars > MAX_TOTAL_IMAGE_B64) {
-            res.status(413).json({ error: "Total image attachment size exceeds limit" });
-            return;
-          }
-          images.push({ mimeType: img.mimeType, data: cleanB64 });
-        }
-      }
-
-      if (!m.text.trim() && (!images || images.length === 0)) {
-        res.status(422).json({ error: "Message cannot be empty" });
-        return;
-      }
-
-      messages.push({
-        role: m.role,
-        text: m.text,
-        ...(images && images.length > 0 ? { images } : {}),
-      });
     }
 
     let currentDate: string | undefined;
@@ -164,7 +175,14 @@ export default async function handler(
     }
 
     const apiKey = decryptSecret(settings.api_key_enc);
-    const result = await runAiChat({
+    const abortController = new AbortController();
+    req.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const stream = await createAiChatStream({
       user: {
         id: user.id,
         timezone: user.timezone,
@@ -176,13 +194,21 @@ export default async function handler(
         baseUrl: settings.base_url,
         apiKey,
       },
-      messages,
+      messages: checked.messages,
       currentDate,
+      abortSignal: abortController.signal,
     });
 
-    res.status(200).json(result);
+    await pipeUIMessageStreamToResponse({
+      response: res,
+      stream,
+    });
     return;
   } catch (err) {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
     if (err instanceof AiConfigError || err instanceof AiProviderError) {
       res.status(err.status).json({ error: err.message });
       return;

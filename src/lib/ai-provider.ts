@@ -1,9 +1,27 @@
 import net from "node:net";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import {
+  convertToModelMessages,
+  isStepCount,
+  jsonSchema,
+  smoothStream,
+  streamText,
+  tool,
+  toUIMessageStream,
+  type JSONSchema7,
+  type LanguageModel,
+  type ToolSet,
+  type UIMessage,
+} from "ai";
 import {
   AI_PROVIDERS,
   DEFAULT_MODELS,
   isAiProvider,
   PRESET_MODELS,
+  type AiMutatedFlags,
   type AiProvider,
 } from "./ai-models";
 import {
@@ -16,7 +34,7 @@ import {
 } from "./mcp";
 import { todayInTz } from "./time";
 
-export { AI_PROVIDERS, DEFAULT_MODELS, isAiProvider, PRESET_MODELS, type AiProvider };
+export { AI_PROVIDERS, DEFAULT_MODELS, isAiProvider, PRESET_MODELS, type AiMutatedFlags, type AiProvider };
 
 export interface AiChatImage {
   mimeType: string;
@@ -35,62 +53,8 @@ export interface AiToolCallSummary {
   summary: string;
 }
 
-export interface AiMutatedFlags {
-  food: boolean;
-  workout: boolean;
-  goals: boolean;
-  weight: boolean;
-}
-
-export interface AiChatConfig {
-  provider: AiProvider;
-  model: string;
-  baseUrl: string | null;
-  apiKey: string;
-}
-
-export interface AiChatResult {
-  reply: string;
-  toolCalls: AiToolCallSummary[];
-  mutated: AiMutatedFlags;
-}
-
-export class AiConfigError extends Error {
-  status = 422;
-  constructor(message: string) {
-    super(message);
-    this.name = "AiConfigError";
-  }
-}
-
-export class AiProviderError extends Error {
-  status: number;
-  constructor(message: string, status = 502) {
-    super(message);
-    this.name = "AiProviderError";
-    this.status = status;
-  }
-}
-
 const REQUEST_TIMEOUT_MS = 45_000;
 const MAX_TOOL_ROUNDS = 8;
-
-const FOOD_MUTATING_TOOLS = new Set([
-  "log_meal",
-  "log_meal_items",
-  "log_meals",
-  "update_meal",
-  "delete_meal",
-  "save_product",
-  "delete_product",
-  "lookup_barcode",
-]);
-
-const WORKOUT_MUTATING_TOOLS = new Set([
-  "log_workout",
-  "import_workouts",
-  "draft_workout_from_previous",
-]);
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
@@ -243,7 +207,31 @@ export const WEB_SEARCH_TOOL = {
 
 const ALL_TOOLS = [...TOOLS, WEB_SEARCH_TOOL];
 
-function sanitizeErrorText(text: string, apiKey: string): string {
+export interface AiChatConfig {
+  provider: AiProvider;
+  model: string;
+  baseUrl: string | null;
+  apiKey: string;
+}
+
+export class AiConfigError extends Error {
+  status = 422;
+  constructor(message: string) {
+    super(message);
+    this.name = "AiConfigError";
+  }
+}
+
+export class AiProviderError extends Error {
+  status: number;
+  constructor(message: string, status = 502) {
+    super(message);
+    this.name = "AiProviderError";
+    this.status = status;
+  }
+}
+
+export function sanitizeErrorText(text: string, apiKey: string): string {
   const clean = apiKey ? text.split(apiKey).join("[REDACTED]") : text;
   return clean.slice(0, 300);
 }
@@ -532,396 +520,94 @@ async function buildSystemPrompt(user: McpUser, currentDate?: string): Promise<s
     .join("\n");
 }
 
-async function executeToolCall(
-  name: string,
-  args: Record<string, unknown>,
-  user: McpUser,
-  config: AiChatConfig,
-  toolCalls: AiToolCallSummary[],
-  mutated: AiMutatedFlags,
-): Promise<{ ok: boolean; output: string }> {
-  try {
-    const output =
-      name === "web_search"
-        ? await executeWebSearch(typeof args.query === "string" ? args.query : "", config)
-        : await callTool(name, args, user);
-
-    toolCalls.push({
-      name,
-      ok: true,
-      summary: output.split("\n")[0]?.slice(0, 120) || "Done",
-    });
-
-    if (FOOD_MUTATING_TOOLS.has(name)) mutated.food = true;
-    if (WORKOUT_MUTATING_TOOLS.has(name)) mutated.workout = true;
-    if (name === "set_goals") mutated.goals = true;
-    if (name === "log_weight") mutated.weight = true;
-
-    return { ok: true, output };
-  } catch (err) {
-    const msg = err instanceof ToolError ? err.message : "Tool execution failed";
-    toolCalls.push({ name, ok: false, summary: msg.slice(0, 120) });
-    return { ok: false, output: `Error: ${msg}` };
+function createLanguageModel(config: AiChatConfig): LanguageModel {
+  if (config.provider === "gemini") {
+    const google = createGoogleGenerativeAI({ apiKey: config.apiKey });
+    return google(config.model);
   }
-}
-
-async function runGeminiChat(
-  systemPrompt: string,
-  messages: AiChatMessage[],
-  user: McpUser,
-  config: AiChatConfig,
-  toolCalls: AiToolCallSummary[],
-  mutated: AiMutatedFlags,
-): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`;
-
-  const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> =
-    messages.map((m) => {
-      const parts: Array<Record<string, unknown>> = [];
-      if (m.text.trim()) parts.push({ text: m.text });
-      for (const img of m.images ?? []) {
-        parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
-      }
-      if (parts.length === 0) parts.push({ text: "(image)" });
-      return { role: m.role === "assistant" ? "model" : "user", parts };
-    });
-
-  const functionDeclarations = ALL_TOOLS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    parameters: sanitizeSchemaForGemini(t.inputSchema),
-  }));
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": config.apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          tools: [{ functionDeclarations }],
-        }),
-      },
-      config.apiKey,
-    );
-
-    if (!res.ok) {
-      await parseProviderError(res, "Gemini", config.apiKey);
-    }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          role?: string;
-          parts?: Array<{
-            text?: string;
-            thought?: boolean;
-            thoughtSignature?: string;
-            functionCall?: { name: string; args?: Record<string, unknown> };
-          }>;
-        };
-      }>;
-    };
-
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
-    const fnCalls = parts.filter((p) => Boolean(p.functionCall?.name));
-
-    if (fnCalls.length === 0) {
-      const reply = parts
-        .filter((p) => !p.thought && typeof p.text === "string")
-        .map((p) => p.text)
-        .join("\n")
-        .trim();
-      return reply || "Done.";
-    }
-
-    // Preserve thoughtSignature and exact model parts in history
-    contents.push({
-      role: "model",
-      parts: parts.map((p) => {
-        const cloned: Record<string, unknown> = {};
-        if (p.text !== undefined) cloned.text = p.text;
-        if (p.thought !== undefined) cloned.thought = p.thought;
-        if (p.thoughtSignature !== undefined) cloned.thoughtSignature = p.thoughtSignature;
-        if (p.functionCall !== undefined) cloned.functionCall = p.functionCall;
-        return cloned;
-      }),
-    });
-
-    const responseParts: Array<Record<string, unknown>> = [];
-    for (const part of fnCalls) {
-      const fc = part.functionCall!;
-      const resTool = await executeToolCall(
-        fc.name,
-        fc.args && typeof fc.args === "object" ? fc.args : {},
-        user,
-        config,
-        toolCalls,
-        mutated,
-      );
-      responseParts.push({
-        functionResponse: {
-          name: fc.name,
-          response: { result: resTool.output },
-        },
-      });
-    }
-    contents.push({ role: "user", parts: responseParts });
+  if (config.provider === "anthropic") {
+    const anthropic = createAnthropic({ apiKey: config.apiKey });
+    return anthropic(config.model);
   }
-
-  return "Reached maximum tool steps. Please check your Food or Workout tab for updates.";
-}
-
-async function runOpenAiChat(
-  systemPrompt: string,
-  messages: AiChatMessage[],
-  user: McpUser,
-  config: AiChatConfig,
-  toolCalls: AiToolCallSummary[],
-  mutated: AiMutatedFlags,
-): Promise<string> {
-  const base = config.baseUrl ? validateBaseUrl(config.baseUrl) : "https://api.openai.com/v1";
-  const url = `${base}/chat/completions`;
-
-  const chatMessages: Array<Record<string, unknown>> = [
-    { role: "system", content: systemPrompt },
-    ...messages.map((m) => {
-      if (m.role === "assistant" || !m.images || m.images.length === 0) {
-        return { role: m.role, content: m.text };
-      }
-      const content: Array<Record<string, unknown>> = [];
-      if (m.text.trim()) content.push({ type: "text", text: m.text });
-      for (const img of m.images) {
-        content.push({
-          type: "image_url",
-          image_url: { url: `data:${img.mimeType};base64,${img.data}` },
-        });
-      }
-      return { role: "user", content };
-    }),
-  ];
-
-  const tools = ALL_TOOLS.map((t) => ({
-    type: "function",
-    function: {
-      name: t.name,
-      description: t.description,
-      parameters: t.inputSchema,
-    },
-  }));
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: config.model,
-          messages: chatMessages,
-          tools,
-        }),
-      },
-      config.apiKey,
-    );
-
-    if (!res.ok) {
-      await parseProviderError(
-        res,
-        config.provider === "openai" ? "OpenAI" : "Provider",
-        config.apiKey,
-      );
-    }
-
-    const data = (await res.json()) as {
-      choices?: Array<{
-        message?: {
-          role?: string;
-          content?: string | null;
-          tool_calls?: Array<{
-            id: string;
-            type?: string;
-            function?: { name?: string; arguments?: string };
-          }>;
-        };
-      }>;
-    };
-
-    const msg = data.choices?.[0]?.message;
-    const calls = msg?.tool_calls ?? [];
-
-    if (calls.length === 0) {
-      return msg?.content?.trim() || "Done.";
-    }
-
-    chatMessages.push({
-      role: "assistant",
-      content: msg?.content ?? null,
-      tool_calls: calls,
-    });
-
-    for (const tc of calls) {
-      const fnName = tc.function?.name || "";
-      let parsedArgs: Record<string, unknown> = {};
-      if (tc.function?.arguments) {
-        try {
-          const parsed = JSON.parse(tc.function.arguments);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            parsedArgs = parsed as Record<string, unknown>;
-          }
-        } catch {
-          parsedArgs = {};
-        }
-      }
-      const resTool = await executeToolCall(fnName, parsedArgs, user, config, toolCalls, mutated);
-      chatMessages.push({
-        role: "tool",
-        tool_call_id: tc.id,
-        content: resTool.output,
-      });
-    }
+  if (config.provider === "openai") {
+    const openai = createOpenAI({ apiKey: config.apiKey });
+    return openai(config.model);
   }
-
-  return "Reached maximum tool steps. Please check your Food or Workout tab for updates.";
-}
-
-async function runAnthropicChat(
-  systemPrompt: string,
-  messages: AiChatMessage[],
-  user: McpUser,
-  config: AiChatConfig,
-  toolCalls: AiToolCallSummary[],
-  mutated: AiMutatedFlags,
-): Promise<string> {
-  const url = "https://api.anthropic.com/v1/messages";
-
-  const anthMessages: Array<{ role: "user" | "assistant"; content: unknown }> = messages.map((m) => {
-    if (m.role === "assistant" || !m.images || m.images.length === 0) {
-      return { role: m.role, content: m.text || "(empty)" };
-    }
-    const blocks: Array<Record<string, unknown>> = [];
-    for (const img of m.images) {
-      blocks.push({
-        type: "image",
-        source: { type: "base64", media_type: img.mimeType, data: img.data },
-      });
-    }
-    if (m.text.trim()) blocks.push({ type: "text", text: m.text });
-    return { role: "user", content: blocks };
+  const baseURL = validateBaseUrl(config.baseUrl ?? "");
+  const custom = createOpenAICompatible({
+    name: "custom",
+    baseURL,
+    apiKey: config.apiKey,
   });
-
-  const tools = ALL_TOOLS.map((t) => ({
-    name: t.name,
-    description: t.description,
-    input_schema: t.inputSchema,
-  }));
-
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": config.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: config.model,
-          max_tokens: 2048,
-          system: systemPrompt,
-          messages: anthMessages,
-          tools,
-        }),
-      },
-      config.apiKey,
-    );
-
-    if (!res.ok) {
-      await parseProviderError(res, "Anthropic", config.apiKey);
-    }
-
-    const data = (await res.json()) as {
-      content?: Array<{
-        type: string;
-        text?: string;
-        id?: string;
-        name?: string;
-        input?: Record<string, unknown>;
-      }>;
-    };
-
-    const blocks = data.content ?? [];
-    const toolUses = blocks.filter((b) => b.type === "tool_use" && b.name && b.id);
-
-    if (toolUses.length === 0) {
-      const reply = blocks
-        .filter((b) => b.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
-        .join("\n")
-        .trim();
-      return reply || "Done.";
-    }
-
-    anthMessages.push({ role: "assistant", content: blocks });
-
-    const toolResults: Array<Record<string, unknown>> = [];
-    for (const tu of toolUses) {
-      const resTool = await executeToolCall(
-        tu.name!,
-        tu.input && typeof tu.input === "object" ? tu.input : {},
-        user,
-        config,
-        toolCalls,
-        mutated,
-      );
-      toolResults.push({
-        type: "tool_result",
-        tool_use_id: tu.id!,
-        content: resTool.output,
-        is_error: !resTool.ok,
-      });
-    }
-    anthMessages.push({ role: "user", content: toolResults });
-  }
-
-  return "Reached maximum tool steps. Please check your Food or Workout tab for updates.";
+  return custom.chatModel(config.model);
 }
 
-export async function runAiChat(params: {
+function buildAiTools(user: McpUser, config: AiChatConfig): ToolSet {
+  const toolSet: ToolSet = {};
+  for (const def of ALL_TOOLS) {
+    toolSet[def.name] = tool({
+      description: def.description,
+      inputSchema: jsonSchema<Record<string, unknown>>(def.inputSchema as unknown as JSONSchema7),
+      execute: async (input) => {
+        const args = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+        try {
+          const output =
+            def.name === "web_search"
+              ? await executeWebSearch(typeof args.query === "string" ? args.query : "", config)
+              : await callTool(def.name, args, user);
+          return output;
+        } catch (err) {
+          const msg = err instanceof ToolError ? err.message : "Tool execution failed";
+          throw new Error(msg);
+        }
+      },
+    });
+  }
+  return toolSet;
+}
+
+export function formatStreamError(err: unknown, apiKey: string): string {
+  if (err instanceof Error) {
+    return sanitizeErrorText(err.message || "AI provider request failed", apiKey);
+  }
+  if (typeof err === "string") {
+    return sanitizeErrorText(err, apiKey);
+  }
+  return "AI provider request failed";
+}
+
+export async function createAiChatStream(params: {
   user: McpUser;
   config: AiChatConfig;
-  messages: AiChatMessage[];
+  messages: UIMessage[];
   currentDate?: string;
-}): Promise<AiChatResult> {
-  const { user, config, messages, currentDate } = params;
-  const systemPrompt = await buildSystemPrompt(user, currentDate);
-  const toolCalls: AiToolCallSummary[] = [];
-  const mutated: AiMutatedFlags = {
-    food: false,
-    workout: false,
-    goals: false,
-    weight: false,
-  };
+  abortSignal?: AbortSignal;
+}) {
+  const { user, config, messages, currentDate, abortSignal } = params;
+  const [systemPrompt, modelMessages] = await Promise.all([
+    buildSystemPrompt(user, currentDate),
+    convertToModelMessages(messages),
+  ]);
 
-  let reply: string;
-  if (config.provider === "gemini") {
-    reply = await runGeminiChat(systemPrompt, messages, user, config, toolCalls, mutated);
-  } else if (config.provider === "anthropic") {
-    reply = await runAnthropicChat(systemPrompt, messages, user, config, toolCalls, mutated);
-  } else {
-    reply = await runOpenAiChat(systemPrompt, messages, user, config, toolCalls, mutated);
-  }
+  const model = createLanguageModel(config);
+  const tools = buildAiTools(user, config);
 
-  return { reply, toolCalls, mutated };
+  const result = streamText({
+    model,
+    instructions: systemPrompt,
+    messages: modelMessages,
+    tools,
+    stopWhen: isStepCount(MAX_TOOL_ROUNDS),
+    experimental_transform: smoothStream({ delayInMs: 12, chunking: "word" }),
+    abortSignal,
+    timeout: { totalMs: REQUEST_TIMEOUT_MS * 3 },
+  });
+
+  return toUIMessageStream({
+    stream: result.stream,
+    tools,
+    onError: (err) => formatStreamError(err, config.apiKey),
+  });
 }
 
 const OPENAI_NON_CHAT_RE =

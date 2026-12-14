@@ -474,14 +474,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
-  sendAiChat: (data: { messages: AiChatMessage[]; currentDate?: string }) =>
-    request<AiChatResponse>("/api/ai/chat", {
-      method: "POST",
-      body: JSON.stringify(data),
-    }),
 };
 
-export type { AiProvider };
+export type { AiMutatedFlags, AiProvider } from "./ai-models";
 
 export interface AiSettingsResponse {
   configured: boolean;
@@ -490,36 +485,6 @@ export interface AiSettingsResponse {
   baseUrl: string | null;
   keyHint: string | null;
   updatedAt: string | null;
-}
-
-export interface AiChatImage {
-  mimeType: string;
-  data: string;
-}
-
-export interface AiChatMessage {
-  role: "user" | "assistant";
-  text: string;
-  images?: AiChatImage[];
-}
-
-export interface AiToolCallSummary {
-  name: string;
-  ok: boolean;
-  summary: string;
-}
-
-export interface AiMutatedFlags {
-  food: boolean;
-  workout: boolean;
-  goals: boolean;
-  weight: boolean;
-}
-
-export interface AiChatResponse {
-  reply: string;
-  toolCalls: AiToolCallSummary[];
-  mutated: AiMutatedFlags;
 }
 
 export interface ClientWorkoutSet {

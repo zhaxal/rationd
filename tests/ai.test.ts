@@ -189,7 +189,7 @@ describe("in-app BYOK AI assistant", () => {
     assert.ok(text2.includes("already exists"));
   });
 
-  it("runs /api/ai/chat with Gemini tool calls and persists logged food entry", async () => {
+  it("streams /api/ai/chat with Gemini tool calls and persists logged food entry", async () => {
     await invokeHandler(aiSettingsHandler, {
       method: "PUT",
       headers: { cookie },
@@ -200,6 +200,15 @@ describe("in-app BYOK AI assistant", () => {
       },
     });
 
+    const sseResponse = (events: unknown[]) =>
+      new Response(
+        events.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join(""),
+        {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        },
+      );
+
     const originalFetch = globalThis.fetch;
     let fetchCount = 0;
 
@@ -209,8 +218,8 @@ describe("in-app BYOK AI assistant", () => {
       assert.equal(headers.get("x-goog-api-key"), "AIzaSyMockedGeminiKey");
 
       if (fetchCount === 1) {
-        return new Response(
-          JSON.stringify({
+        return sseResponse([
+          {
             candidates: [
               {
                 content: {
@@ -232,26 +241,26 @@ describe("in-app BYOK AI assistant", () => {
                     },
                   ],
                 },
+                finishReason: "STOP",
               },
             ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+          },
+        ]);
       }
 
-      return new Response(
-        JSON.stringify({
+      return sseResponse([
+        {
           candidates: [
             {
               content: {
                 role: "model",
                 parts: [{ text: "Logged Greek Yogurt Bowl (250 kcal) for breakfast." }],
               },
+              finishReason: "STOP",
             },
           ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+        },
+      ]);
     }) as typeof fetch;
 
     try {
@@ -260,22 +269,19 @@ describe("in-app BYOK AI assistant", () => {
         headers: { cookie },
         body: {
           currentDate: "2026-09-15",
-          messages: [{ role: "user", text: "Log a Greek yogurt bowl for breakfast" }],
+          messages: [
+            {
+              id: "msg-1",
+              role: "user",
+              parts: [{ type: "text", text: "Log a Greek yogurt bowl for breakfast" }],
+            },
+          ],
         },
       });
       assert.equal(chatRes.statusCode, 200);
-      const body = chatRes.json<{
-        reply: string;
-        toolCalls: Array<{ name: string; ok: boolean }>;
-        mutated: { food: boolean; workout: boolean };
-      }>();
-      assert.equal(body.reply, "Logged Greek Yogurt Bowl (250 kcal) for breakfast.");
-      assert.equal(body.mutated.food, true);
-      assert.equal(body.mutated.workout, false);
-      assert.deepEqual(
-        body.toolCalls.map((t) => ({ name: t.name, ok: t.ok })),
-        [{ name: "log_meal", ok: true }],
-      );
+      assert.ok(chatRes.body.includes("log_meal"));
+      assert.ok(chatRes.body.includes("Greek Yogurt Bowl"));
+      assert.ok(chatRes.body.includes("breakfast."));
 
       const entries = await db
         .selectFrom("food_entry")

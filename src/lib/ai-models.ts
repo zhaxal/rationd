@@ -43,3 +43,43 @@ export const PRESET_MODELS: Record<AiProvider, string[]> = {
 export function isAiProvider(v: unknown): v is AiProvider {
   return typeof v === "string" && (AI_PROVIDERS as readonly string[]).includes(v);
 }
+
+export const FOOD_MUTATING_TOOLS = new Set([
+  "log_meal",
+  "log_meal_items",
+  "log_meals",
+  "update_meal",
+  "delete_meal",
+  "save_product",
+  "delete_product",
+  "lookup_barcode",
+]);
+
+export const WORKOUT_MUTATING_TOOLS = new Set([
+  "log_workout",
+  "import_workouts",
+  "draft_workout_from_previous",
+]);
+
+export interface AiMutatedFlags {
+  food: boolean;
+  workout: boolean;
+  goals: boolean;
+  weight: boolean;
+}
+
+export function getMutatedFlagsForTools(toolNames: Iterable<string>): AiMutatedFlags {
+  const mutated: AiMutatedFlags = {
+    food: false,
+    workout: false,
+    goals: false,
+    weight: false,
+  };
+  for (const name of toolNames) {
+    if (FOOD_MUTATING_TOOLS.has(name)) mutated.food = true;
+    if (WORKOUT_MUTATING_TOOLS.has(name)) mutated.workout = true;
+    if (name === "set_goals") mutated.goals = true;
+    if (name === "log_weight") mutated.weight = true;
+  }
+  return mutated;
+}

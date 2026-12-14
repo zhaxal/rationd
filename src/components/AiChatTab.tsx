@@ -1,24 +1,32 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ImagePlus, ArrowUp, Sparkles, Trash2, X } from "lucide-react";
-import { PROVIDER_LABELS } from "@/lib/ai-models";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useChat } from "@ai-sdk/react";
 import {
-  api,
-  type AiChatImage,
+  DefaultChatTransport,
+  getToolName,
+  isToolUIPart,
+  type FileUIPart,
+  type UIMessage,
+} from "ai";
+import {
+  ArrowDown,
+  ArrowUp,
+  ImagePlus,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useStickToBottom } from "use-stick-to-bottom";
+import {
+  getMutatedFlagsForTools,
+  PROVIDER_LABELS,
   type AiMutatedFlags,
-  type AiSettingsResponse,
-  type AiToolCallSummary,
-} from "@/lib/api-client";
+} from "@/lib/ai-models";
+import { api, type AiSettingsResponse } from "@/lib/api-client";
 import ChatMarkdown from "@/components/ChatMarkdown";
-
-interface UiMessage {
-  id: string;
-  role: "user" | "assistant";
-  text: string;
-  images?: AiChatImage[];
-  toolCalls?: AiToolCallSummary[];
-}
 
 const QUICK_PROMPTS = [
   { label: "200g air-fried chicken breast", prompt: "Log 200g air-fried chicken breast" },
@@ -30,7 +38,7 @@ const QUICK_PROMPTS = [
   { label: "How are my macros today?", prompt: "How are my calories and macros looking today?" },
 ];
 
-const TOOL_LABELS: Record<string, string> = {
+const TOOL_LABELS_DONE: Record<string, string> = {
   log_meal: "Logged meal",
   log_meal_items: "Logged meal items",
   log_meals: "Logged meals",
@@ -53,8 +61,34 @@ const TOOL_LABELS: Record<string, string> = {
   log_weight: "Logged weight",
 };
 
-function formatToolLabel(name: string): string {
-  return TOOL_LABELS[name] ?? name.replace(/_/g, " ");
+const TOOL_LABELS_ACTIVE: Record<string, string> = {
+  log_meal: "Logging meal…",
+  log_meal_items: "Logging meal items…",
+  log_meals: "Logging meals…",
+  update_meal: "Updating meal…",
+  delete_meal: "Deleting meal…",
+  save_product: "Saving product…",
+  delete_product: "Deleting product…",
+  search_products: "Checking catalog…",
+  lookup_barcode: "Looking up barcode…",
+  web_search: "Searching web…",
+  draft_workout_from_previous: "Drafting workout…",
+  log_workout: "Logging workout…",
+  import_workouts: "Importing workouts…",
+  get_summary: "Reading summary…",
+  get_entries: "Reading entries…",
+  get_workout: "Reading workout…",
+  get_exercise_history: "Checking exercise history…",
+  suggest_next_workout: "Suggesting workout…",
+  set_goals: "Updating goals…",
+  log_weight: "Logging weight…",
+};
+
+function formatToolLabel(name: string, active: boolean): string {
+  const map = active ? TOOL_LABELS_ACTIVE : TOOL_LABELS_DONE;
+  if (map[name]) return map[name];
+  const base = name.replace(/_/g, " ");
+  return active ? `${base}…` : base;
 }
 
 export function aiChatStorageKey(userId: string): string {
@@ -79,7 +113,37 @@ export function clearAiChatHistory(userId?: string): void {
   }
 }
 
-async function resizeImageToJpeg(file: File): Promise<AiChatImage> {
+function loadStoredMessages(userId: string): UIMessage[] {
+  if (!userId || typeof sessionStorage === "undefined") return [];
+  try {
+    const raw = sessionStorage.getItem(aiChatStorageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: UIMessage[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const m = item as Record<string, unknown>;
+      if (m.role !== "user" && m.role !== "assistant") continue;
+      if (typeof m.id !== "string") continue;
+      if (Array.isArray(m.parts)) {
+        out.push(item as UIMessage);
+      } else if (typeof m.text === "string" && m.text.trim()) {
+        // Gracefully migrate any pre-streaming sessionStorage messages
+        out.push({
+          id: m.id,
+          role: m.role,
+          parts: [{ type: "text", text: m.text }],
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function resizeImageToJpeg(file: File): Promise<FileUIPart> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
@@ -107,15 +171,47 @@ async function resizeImageToJpeg(file: File): Promise<AiChatImage> {
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
-    const b64 = dataUrl.split(",")[1] || "";
-    return { mimeType: file.type || "image/jpeg", data: b64 };
+    return {
+      type: "file",
+      mediaType: file.type || "image/jpeg",
+      url: dataUrl,
+    };
   }
   ctx.drawImage(img, 0, 0, width, height);
   const outUrl = canvas.toDataURL("image/jpeg", 0.82);
   return {
-    mimeType: "image/jpeg",
-    data: outUrl.split(",")[1] || "",
+    type: "file",
+    mediaType: "image/jpeg",
+    url: outUrl,
   };
+}
+
+function summarizeToolOutput(output: unknown): string {
+  if (typeof output === "string") {
+    return output.split("\n")[0]?.slice(0, 140) || "Done";
+  }
+  if (output && typeof output === "object") {
+    try {
+      return JSON.stringify(output).slice(0, 140);
+    } catch {
+      return "Done";
+    }
+  }
+  return "Done";
+}
+
+function formatChatError(err: Error | undefined): string | null {
+  if (!err) return null;
+  const msg = err.message?.trim();
+  if (!msg) return "Failed to reach AI assistant";
+  try {
+    const parsed = JSON.parse(msg) as { error?: string; message?: string };
+    if (typeof parsed.error === "string" && parsed.error) return parsed.error;
+    if (typeof parsed.message === "string" && parsed.message) return parsed.message;
+  } catch {
+    // Plain text error message
+  }
+  return msg;
 }
 
 export default function AiChatTab({
@@ -131,32 +227,69 @@ export default function AiChatTab({
 }) {
   const [settings, setSettings] = useState<AiSettingsResponse | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(true);
-  const [messages, setMessages] = useState<UiMessage[]>(() => {
-    if (!userId || typeof sessionStorage === "undefined") return [];
-    try {
-      const raw = sessionStorage.getItem(aiChatStorageKey(userId));
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (m): m is UiMessage =>
-          Boolean(m) &&
-          typeof m === "object" &&
-          (m.role === "user" || m.role === "assistant") &&
-          typeof m.text === "string",
-      );
-    } catch {
-      return [];
-    }
-  });
   const [input, setInput] = useState("");
-  const [pendingImages, setPendingImages] = useState<AiChatImage[]>([]);
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [pendingImages, setPendingImages] = useState<FileUIPart[]>([]);
+  const [localError, setLocalError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
+  const onMutatedRef = useRef(onMutated);
+
+  useEffect(() => {
+    onMutatedRef.current = onMutated;
+  }, [onMutated]);
+
+  const initialMessages = useMemo(() => loadStoredMessages(userId), [userId]);
+
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: "/api/ai/chat",
+        prepareSendMessagesRequest: ({ messages: outgoing, body }) => ({
+          body: {
+            ...body,
+            messages: outgoing.slice(-20),
+          },
+        }),
+      }),
+    [],
+  );
+
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    regenerate,
+    stop,
+    status,
+    error: chatError,
+    clearError,
+  } = useChat({
+    id: userId ? `rationd-chat-${userId}` : "rationd-chat",
+    messages: initialMessages,
+    transport,
+    onFinish: ({ message }) => {
+      const succeededTools: string[] = [];
+      for (const part of message.parts) {
+        if (isToolUIPart(part) && part.state === "output-available") {
+          succeededTools.push(getToolName(part));
+        }
+      }
+      if (succeededTools.length > 0) {
+        const flags = getMutatedFlagsForTools(succeededTools);
+        if (flags.food || flags.workout || flags.goals || flags.weight) {
+          onMutatedRef.current(flags);
+        }
+      }
+    },
+  });
+
+  const isBusy = status === "submitted" || status === "streaming";
+
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
+    initial: "instant",
+    resize: "smooth",
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -176,96 +309,76 @@ export default function AiChatTab({
 
   useEffect(() => {
     if (!userId || typeof sessionStorage === "undefined") return;
+    if (isBusy) return;
     try {
       // Omit large base64 images from sessionStorage to avoid quota overflow.
-      const compact = messages.slice(-20).map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        ...(m.toolCalls ? { toolCalls: m.toolCalls } : {}),
+      const compact: UIMessage[] = messages.slice(-20).map((m) => ({
+        ...m,
+        parts: m.parts.filter((p) => p.type !== "file"),
       }));
       sessionStorage.setItem(aiChatStorageKey(userId), JSON.stringify(compact));
     } catch {
       // Ignore quota errors
     }
-  }, [messages, userId]);
+  }, [messages, userId, isBusy]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sending]);
+  const handleFiles = useCallback(
+    async (files: FileList | File[] | null) => {
+      if (!files || files.length === 0) return;
+      setLocalError(null);
+      const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
+      if (list.length === 0) return;
+      const remaining = Math.max(0, 4 - pendingImages.length);
+      const selected = list.slice(0, remaining);
+      if (selected.length === 0) {
+        setLocalError("Maximum 4 photos per message");
+        return;
+      }
+      try {
+        const processed = await Promise.all(selected.map((f) => resizeImageToJpeg(f)));
+        setPendingImages((prev) => [...prev, ...processed].slice(0, 4));
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : "Could not process image");
+      }
+    },
+    [pendingImages.length],
+  );
 
-  const handleFiles = useCallback(async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setError(null);
-    const remaining = Math.max(0, 4 - pendingImages.length);
-    const selected = Array.from(files).slice(0, remaining);
-    if (selected.length === 0) {
-      setError("Maximum 4 photos per message");
-      return;
-    }
-    try {
-      const processed = await Promise.all(selected.map((f) => resizeImageToJpeg(f)));
-      setPendingImages((prev) => [...prev, ...processed].slice(0, 4));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not process image");
-    }
-  }, [pendingImages.length]);
-
-  const sendMessage = useCallback(async () => {
-    if (sending) return;
+  const submitMessage = useCallback(() => {
+    if (isBusy) return;
     const trimmed = input.trim();
     if (!trimmed && pendingImages.length === 0) return;
 
-    setError(null);
-    const userMsg: UiMessage = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      role: "user",
-      text: trimmed,
-      ...(pendingImages.length > 0 ? { images: pendingImages } : {}),
-    };
+    setLocalError(null);
+    clearError();
 
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    const parts: UIMessage["parts"] = [];
+    if (trimmed) {
+      parts.push({ type: "text", text: trimmed });
+    }
+    for (const img of pendingImages) {
+      parts.push(img);
+    }
+
     setInput("");
     setPendingImages([]);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
-    setSending(true);
 
-    try {
-      const payloadMessages = nextHistory.slice(-20).map((m) => ({
-        role: m.role,
-        text: m.text,
-        ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-      }));
-
-      const res = await api.sendAiChat({
-        messages: payloadMessages,
-        currentDate: date,
-      });
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `${Date.now()}-reply`,
-          role: "assistant",
-          text: res.reply,
-          toolCalls: res.toolCalls,
-        },
-      ]);
-
-      if (res.mutated.food || res.mutated.workout || res.mutated.goals || res.mutated.weight) {
-        onMutated(res.mutated);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach AI assistant");
-    } finally {
-      setSending(false);
-    }
-  }, [date, input, messages, onMutated, pendingImages, sending]);
+    void sendMessage(
+      {
+        role: "user",
+        parts,
+      },
+      { body: { currentDate: date } },
+    );
+    void scrollToBottom();
+  }, [clearError, date, input, isBusy, pendingImages, scrollToBottom, sendMessage]);
 
   function clearChat() {
+    if (isBusy) void stop();
     setMessages([]);
-    setError(null);
+    setLocalError(null);
+    clearError();
     if (userId) clearAiChatHistory(userId);
   }
 
@@ -276,9 +389,20 @@ export default function AiChatTab({
     }, 0);
   }
 
+  const displayError = localError || formatChatError(chatError);
+
   const providerLabel = settings?.configured
     ? `${PROVIDER_LABELS[settings.provider]} · ${settings.model}`
     : undefined;
+
+  const lastMessage = messages[messages.length - 1];
+  const lastAssistantHasVisibleContent =
+    lastMessage?.role === "assistant" &&
+    lastMessage.parts.some(
+      (p) => (p.type === "text" && p.text.trim().length > 0) || isToolUIPart(p),
+    );
+  const showThinkingIndicator =
+    status === "submitted" || (status === "streaming" && !lastAssistantHasVisibleContent);
 
   return (
     <>
@@ -315,8 +439,8 @@ export default function AiChatTab({
           </section>
         </div>
       ) : (
-        <div className="flex min-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-8.5rem)] flex-col">
-          <div className="mb-4 flex items-center justify-between gap-2 border-b border-line-soft pb-2.5">
+        <div className="flex h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-8.5rem)] flex-col">
+          <div className="mb-3 flex shrink-0 items-center justify-between gap-2 border-b border-line-soft pb-2.5">
             <div className="flex items-baseline gap-2">
               <h1 className="text-sm font-semibold uppercase tracking-widest text-ink">AI</h1>
               <span className="num text-2xs text-ink-faint">{date}</span>
@@ -364,77 +488,166 @@ export default function AiChatTab({
               </div>
             </div>
           ) : (
-            <div className="flex-1 space-y-5 pb-6">
-              {messages.map((m) =>
-                m.role === "user" ? (
-                  <div
-                    key={m.id}
-                    className="ml-auto max-w-[85%] rounded-lg border border-line bg-panel-2 px-3.5 py-2.5 text-sm leading-relaxed text-ink"
-                  >
-                    {m.images && m.images.length > 0 && (
-                      <div className="mb-2 flex flex-wrap gap-2">
-                        {m.images.map((img, idx) => (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            key={idx}
-                            src={`data:${img.mimeType};base64,${img.data}`}
-                            alt={`Attachment ${idx + 1}`}
-                            className="h-20 w-20 rounded object-cover"
-                            style={{ border: "1px solid var(--line)" }}
-                          />
-                        ))}
-                      </div>
-                    )}
-                    {m.text && <div className="whitespace-pre-wrap">{m.text}</div>}
-                  </div>
-                ) : (
-                  <div key={m.id} className="space-y-2">
-                    {m.toolCalls && m.toolCalls.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {m.toolCalls.map((tc, idx) => (
-                          <span
-                            key={`${tc.name}-${idx}`}
-                            title={tc.summary}
-                            className="inline-flex items-center gap-1.5 rounded border border-line-soft bg-panel px-2 py-0.5 text-2xs text-ink-dim"
-                          >
-                            <span
-                              className="inline-block h-1.5 w-1.5 rounded-full"
-                              style={{ background: tc.ok ? "var(--ok)" : "var(--over)" }}
-                            />
-                            <span>{formatToolLabel(tc.name)}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {m.text && <ChatMarkdown text={m.text} />}
-                  </div>
-                ),
-              )}
+            <div className="relative min-h-0 flex-1">
+              <div
+                ref={scrollRef}
+                className="h-full overflow-y-auto overscroll-contain pr-0.5"
+              >
+                <div ref={contentRef} className="space-y-5 pb-6">
+                  {messages.map((m, msgIndex) => {
+                    const isLast = msgIndex === messages.length - 1;
+                    const isStreamingThis = isLast && m.role === "assistant" && status === "streaming";
 
-              {sending && (
-                <div className="flex items-center gap-2 py-1 text-xs text-ink-faint">
-                  <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                  <span>Thinking…</span>
+                    if (m.role === "user") {
+                      const fileParts = m.parts.filter(
+                        (p): p is FileUIPart =>
+                          p.type === "file" && Boolean(p.mediaType?.startsWith("image/")),
+                      );
+                      const textParts = m.parts.filter(
+                        (p): p is { type: "text"; text: string } => p.type === "text",
+                      );
+                      const userText = textParts.map((p) => p.text).join("\n").trim();
+
+                      return (
+                        <div
+                          key={m.id}
+                          className="ml-auto max-w-[85%] rounded-lg border border-line bg-panel-2 px-3.5 py-2.5 text-sm leading-relaxed text-ink"
+                        >
+                          {fileParts.length > 0 && (
+                            <div className="mb-2 flex flex-wrap gap-2">
+                              {fileParts.map((img, idx) => (
+                                // eslint-disable-next-line @next/next/no-img-element
+                                <img
+                                  key={`${m.id}-img-${idx}`}
+                                  src={img.url}
+                                  alt={`Attachment ${idx + 1}`}
+                                  className="h-20 w-20 rounded object-cover"
+                                  style={{ border: "1px solid var(--line)" }}
+                                />
+                              ))}
+                            </div>
+                          )}
+                          {userText && <div className="whitespace-pre-wrap">{userText}</div>}
+                        </div>
+                      );
+                    }
+
+                    const toolParts = m.parts.filter((p) => isToolUIPart(p));
+                    const textParts = m.parts.filter(
+                      (p): p is { type: "text"; text: string } =>
+                        p.type === "text" && p.text.length > 0,
+                    );
+                    const combinedText = textParts.map((p) => p.text).join("\n\n");
+
+                    return (
+                      <div key={m.id} className="space-y-2">
+                        {toolParts.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {toolParts.map((tp, idx) => {
+                              const toolName = getToolName(tp);
+                              const isRunning =
+                                tp.state === "input-streaming" || tp.state === "input-available";
+                              const isError = tp.state === "output-error";
+                              const tooltip = isError
+                                ? tp.errorText || "Tool failed"
+                                : tp.state === "output-available"
+                                  ? summarizeToolOutput(tp.output)
+                                  : undefined;
+
+                              return (
+                                <span
+                                  key={tp.toolCallId || `${toolName}-${idx}`}
+                                  title={tooltip}
+                                  className="inline-flex items-center gap-1.5 rounded border border-line-soft bg-panel px-2 py-0.5 text-2xs text-ink-dim"
+                                >
+                                  <span
+                                    className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                      isRunning ? "animate-pulse" : ""
+                                    }`}
+                                    style={{
+                                      background: isRunning
+                                        ? "var(--accent)"
+                                        : isError
+                                          ? "var(--over)"
+                                          : "var(--ok)",
+                                    }}
+                                  />
+                                  <span>{formatToolLabel(toolName, isRunning)}</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {combinedText && (
+                          <ChatMarkdown text={combinedText} isAnimating={isStreamingThis} />
+                        )}
+
+                        {isLast && !isBusy && (
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => void regenerate({ body: { currentDate: date } })}
+                              className="inline-flex items-center gap-1 text-2xs text-ink-faint transition-colors hover:text-ink"
+                              title="Regenerate response"
+                            >
+                              <RotateCcw size={11} aria-hidden="true" />
+                              Retry
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {showThinkingIndicator && (
+                    <div className="flex items-center gap-2 py-1 text-xs text-ink-faint">
+                      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                      <span>Thinking…</span>
+                    </div>
+                  )}
                 </div>
+              </div>
+
+              {!isAtBottom && (
+                <button
+                  type="button"
+                  onClick={() => void scrollToBottom()}
+                  aria-label="Scroll to latest message"
+                  className="absolute bottom-2 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-panel text-ink-dim shadow-sm transition-colors hover:border-accent hover:text-ink"
+                >
+                  <ArrowDown size={14} />
+                </button>
               )}
-              <div ref={endRef} />
             </div>
           )}
 
-          {error && (
-            <p
+          {displayError && (
+            <div
               role="alert"
-              className="mb-2 rounded px-3 py-2 text-xs"
+              className="mb-2 flex shrink-0 items-center justify-between gap-2 rounded px-3 py-2 text-xs"
               style={{
                 background: "color-mix(in srgb, var(--over) 10%, transparent)",
                 color: "var(--over)",
               }}
             >
-              {error}
-            </p>
+              <span className="min-w-0 break-words">{displayError}</span>
+              {chatError && !isBusy && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearError();
+                    void regenerate({ body: { currentDate: date } });
+                  }}
+                  className="shrink-0 underline underline-offset-2"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           )}
 
-          <div className="sticky bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-20 mt-auto bg-bg pt-2.5">
+          <div className="shrink-0 bg-bg pt-2">
             <div className="rounded-lg border border-line bg-panel p-1.5 transition-colors focus-within:border-accent">
               {pendingImages.length > 0 && (
                 <div className="flex flex-wrap gap-2 px-1.5 pb-2 pt-1">
@@ -442,7 +655,7 @@ export default function AiChatTab({
                     <div key={idx} className="relative">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
-                        src={`data:${img.mimeType};base64,${img.data}`}
+                        src={img.url}
                         alt={`Pending ${idx + 1}`}
                         className="h-14 w-14 rounded object-cover"
                         style={{ border: "1px solid var(--line)" }}
@@ -477,7 +690,7 @@ export default function AiChatTab({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={sending || pendingImages.length >= 4}
+                  disabled={isBusy || pendingImages.length >= 4}
                   aria-label="Attach photo"
                   title="Attach photo (label, receipt, or meal)"
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-panel-2 hover:text-ink disabled:opacity-40"
@@ -494,26 +707,46 @@ export default function AiChatTab({
                     e.target.style.height = "auto";
                     e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
                   }}
+                  onPaste={(e) => {
+                    const imageFiles = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                      f.type.startsWith("image/"),
+                    );
+                    if (imageFiles.length > 0) {
+                      e.preventDefault();
+                      void handleFiles(imageFiles);
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      void sendMessage();
+                      submitMessage();
                     }
                   }}
                   placeholder='e.g. "Log 200g air-fried chicken breast" or attach a photo…'
                   className="min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[16px] leading-5 text-ink placeholder:text-ink-faint outline-none sm:text-sm"
-                  disabled={sending}
                 />
 
-                <button
-                  type="button"
-                  onClick={() => void sendMessage()}
-                  disabled={sending || (!input.trim() && pendingImages.length === 0)}
-                  aria-label="Send message"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-ink text-panel transition-opacity disabled:opacity-35"
-                >
-                  <ArrowUp size={16} />
-                </button>
+                {isBusy ? (
+                  <button
+                    type="button"
+                    onClick={() => void stop()}
+                    aria-label="Stop generating"
+                    title="Stop generating"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-ink text-panel transition-opacity hover:opacity-85"
+                  >
+                    <Square size={13} className="fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={submitMessage}
+                    disabled={!input.trim() && pendingImages.length === 0}
+                    aria-label="Send message"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-ink text-panel transition-opacity disabled:opacity-35"
+                  >
+                    <ArrowUp size={16} />
+                  </button>
+                )}
               </div>
             </div>
           </div>

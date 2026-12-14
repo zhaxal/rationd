@@ -63,7 +63,13 @@ export async function invokeHandler(
       });
     };
 
+    let headersSent = false;
+    let writableEnded = false;
     const res = new EventEmitter() as unknown as NextApiResponse;
+    Object.defineProperties(res, {
+      headersSent: { get: () => headersSent },
+      writableEnded: { get: () => writableEnded },
+    });
     Object.assign(res, {
       statusCode: 200,
       status(code: number) {
@@ -71,9 +77,29 @@ export async function invokeHandler(
         res.statusCode = code;
         return res;
       },
+      writeHead(code: number, hdrs?: Record<string, string | string[]>) {
+        statusCode = code;
+        res.statusCode = code;
+        headersSent = true;
+        if (hdrs) {
+          for (const [k, v] of Object.entries(hdrs)) {
+            headers[k.toLowerCase()] = Array.isArray(v) ? v.map(String) : String(v);
+          }
+        }
+        return res;
+      },
+      flushHeaders() {
+        headersSent = true;
+      },
       setHeader(name: string, val: string | number | readonly string[]) {
         const key = name.toLowerCase();
         headers[key] = Array.isArray(val) ? val.map(String) : String(val);
+        return res;
+      },
+      setHeaders(hdrs: Headers | Map<string, string | string[]>) {
+        hdrs.forEach((val: string | string[], key: string) => {
+          headers[key.toLowerCase()] = Array.isArray(val) ? val.map(String) : String(val);
+        });
         return res;
       },
       getHeader(name: string) {
@@ -88,13 +114,24 @@ export async function invokeHandler(
       removeHeader(name: string) {
         delete headers[name.toLowerCase()];
       },
+      write(chunk: unknown) {
+        headersSent = true;
+        if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+        else if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
+        else if (typeof chunk === "string") chunks.push(Buffer.from(chunk, "utf8"));
+        return true;
+      },
       json(data: unknown) {
+        headersSent = true;
+        writableEnded = true;
         if (!headers["content-type"]) headers["content-type"] = "application/json";
         chunks.push(Buffer.from(JSON.stringify(data), "utf8"));
         finish();
         return res;
       },
       send(data: unknown) {
+        headersSent = true;
+        writableEnded = true;
         if (Buffer.isBuffer(data)) chunks.push(data);
         else if (typeof data === "string") chunks.push(Buffer.from(data, "utf8"));
         else if (data !== undefined) chunks.push(Buffer.from(JSON.stringify(data), "utf8"));
@@ -102,6 +139,8 @@ export async function invokeHandler(
         return res;
       },
       end(data?: unknown) {
+        headersSent = true;
+        writableEnded = true;
         if (data !== undefined && data !== null) {
           chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(String(data), "utf8"));
         }
