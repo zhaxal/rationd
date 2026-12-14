@@ -56,15 +56,22 @@ export function Meter({
   bound?: "min" | "max";
 }) {
   const actualValue = value ?? current ?? 0;
-  const over = goal ? actualValue > goal : false;
-  // Past the goal the track re-scales to the value, so the goal becomes a tick
-  // inside the bar rather than the end of it. Clamping at 100% drew 165/150
-  // and 300/150 as the same full bar — the instrument stopped measuring at
-  // exactly the point the measurement got interesting.
-  const pct = goal ? (over ? 100 : (actualValue / goal) * 100) : 0;
-  const goalTickPct = goal && over ? (goal / actualValue) * 100 : null;
+  const hasGoal = goal != null && goal >= 0;
+  const isMinFloor = bound === "min";
+  // For minimum goals (e.g. Protein / Fiber), exceeding the target is a win, never red "over".
+  const overMax = hasGoal && !isMinFloor && actualValue > goal;
+  const exceededMin = hasGoal && isMinFloor && goal > 0 && actualValue > goal;
+  const pct =
+    hasGoal && goal > 0
+      ? actualValue >= goal
+        ? 100
+        : (actualValue / goal) * 100
+      : hasGoal && goal === 0
+        ? 0
+        : 0;
+  const goalTickPct = hasGoal && goal > 0 && (overMax || exceededMin) ? (goal / actualValue) * 100 : null;
   const shown = Math.round(actualValue * 10) / 10;
-  const overBy = goal && over ? Math.round((actualValue - goal) * 10) / 10 : null;
+  const overBy = hasGoal && overMax ? Math.round((actualValue - goal) * 10) / 10 : null;
   const lg = size === "lg";
 
   return (
@@ -76,13 +83,13 @@ export function Meter({
         <span className="num min-w-0 [overflow-wrap:anywhere] text-ink-dim" style={{ fontSize: lg ? 13 : 11 }}>
           <span
             className="font-semibold"
-            style={{ color: over ? "var(--over)" : "var(--ink)" }}
+            style={{ color: overMax ? "var(--over)" : "var(--ink)" }}
           >
             {shown}
           </span>
-          {goal ? `/${goal}` : ""}
+          {hasGoal ? `/${goal}` : ""}
           <span className="text-ink-faint">{unit}</span>
-          {goal && bound ? (
+          {hasGoal && bound ? (
             <span className="text-ink-faint"> {bound}</span>
           ) : null}
           {/* Hue alone carried "over" before this, which is a WCAG 1.4.1
@@ -102,7 +109,7 @@ export function Meter({
       <div className="h-1 shrink-0" aria-hidden="true" />
       {/* No goal means no rail. An empty track reads as "you have eaten nothing"
           rather than "no target set" — a hairline says unset without lying. */}
-      {goal ? (
+      {hasGoal ? (
         <div
           role="progressbar"
           aria-label={`${label} progress`}
@@ -117,7 +124,7 @@ export function Meter({
           className="relative mt-auto w-full overflow-hidden rounded-sm"
           style={{ height: lg ? 6 : 4, marginTop: "auto", background: "var(--line-soft)" }}
         >
-          <MeterFill progress={pct} over={over} />
+          <MeterFill progress={pct} over={overMax} />
           {/* Where the goal sits inside an overshooting bar. At 165/150 it
               stands near the end; at 300/150 it stands at the middle. The
               shape differs, not just the colour. */}

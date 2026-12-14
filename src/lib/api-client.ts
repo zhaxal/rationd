@@ -295,14 +295,16 @@ export const api = {
     request<Trends>(`/api/trends?from=${from}&to=${to}`),
 
   /** `unavailable` means the lookup could not be reached, not that it found nothing. */
-  searchFoods: (q: string) =>
+  searchFoods: (q: string, signal?: AbortSignal) =>
     request<{ results: FoodSearchResult[]; unavailable?: boolean }>(
       `/api/foods/search?q=${encodeURIComponent(q)}`,
+      signal ? { signal } : undefined,
     ),
 
-  listProducts: (q?: string) =>
+  listProducts: (q?: string, signal?: AbortSignal) =>
     request<{ products: Product[] }>(
       `/api/products${q ? `?q=${encodeURIComponent(q)}` : ""}`,
+      signal ? { signal } : undefined,
     ),
   saveProduct: (data: Partial<ProductInput>) =>
     request<{ product: Product }>("/api/products", {
@@ -319,11 +321,13 @@ export const api = {
 
   // Log a saved product by weight — macros scale from the per-100 basis.
   /** The saved catalog first, then Open Food Facts. */
-  lookupBarcode: (code: string) =>
+  lookupBarcode: (code: string, opts?: { autoSave?: boolean }) =>
     request<{
       source: "saved" | "openfoodfacts" | "none";
       product: (ProductInput & { id?: string }) | null;
-    }>(`/api/products/barcode/${encodeURIComponent(code)}`),
+      savedProduct?: Product;
+      fetchFailed?: boolean;
+    }>(`/api/products/barcode/${encodeURIComponent(code)}${opts?.autoSave ? "?autoSave=1" : ""}`),
 
   getWorkout: (date: string) =>
     request<{ workout: ClientWorkout | null; exerciseStats: Record<string, ExerciseStats> }>(
@@ -350,10 +354,11 @@ export const api = {
     });
   },
 
-  searchExercises: (q?: string, muscle?: string) => {
+  searchExercises: (q?: string, muscle?: string, opts?: { includeSummary?: boolean }) => {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (muscle && muscle !== "All") params.set("muscle", muscle);
+    if (opts?.includeSummary === false) params.set("includeSummary", "0");
     const qs = params.toString();
     return request<{
       exercises: Array<{
@@ -474,9 +479,96 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  stageAiAttachment: (data: {
+    mediaType: string;
+    dataBase64: string;
+    filename?: string;
+  }) =>
+    request<{
+      id: string;
+      mediaType: string;
+      byteSize: number;
+      createdAt: string;
+      expiresAt: string;
+    }>("/api/ai/attachments", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  deleteAiAttachment: (id: string) =>
+    request<{ ok: boolean }>(`/api/ai/attachments?id=${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listAiRuns: () => request<{ runs: AiRunResponse[] }>("/api/ai/runs"),
+  getAiRun: (id: string) =>
+    request<{ run: AiRunResponse }>(`/api/ai/runs/${encodeURIComponent(id)}`),
+  cancelAiRun: (id: string) =>
+    request<{ ok: boolean; status: string }>(`/api/ai/runs/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  getPushConfig: () => request<PushConfigResponse>("/api/push/config"),
+  subscribePush: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
+    request<{ ok: boolean; id: string }>("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify(sub),
+    }),
+  unsubscribePush: (endpoint?: string) =>
+    request<{ ok: boolean; deletedCount: number; remainingCount: number }>("/api/push/subscribe", {
+      method: "DELETE",
+      body: endpoint ? JSON.stringify({ endpoint }) : undefined,
+    }),
+  sendTestPush: () =>
+    request<{ ok: boolean; delivered: number; failed: number; pruned: number }>("/api/push/test", {
+      method: "POST",
+    }),
+  scheduleRestTimerPush: (data: { timerId: string; fireAt: string; totalSeconds: number }) =>
+    request<{
+      ok: boolean;
+      scheduled: boolean;
+      deliveryMode: "qstash" | "local" | "external";
+      timerId: string;
+      fireAt: string;
+    }>("/api/push/timer", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  cancelRestTimerPush: (opts?: { keepalive?: boolean }) =>
+    request<{ ok: boolean }>("/api/push/timer", {
+      method: "DELETE",
+      keepalive: opts?.keepalive,
+    }),
 };
 
+export interface PushConfigResponse {
+  configured: boolean;
+  publicKey: string | null;
+  subscribed: boolean;
+  subscriptionCount: number;
+  deliveryMode: "qstash" | "local" | "external";
+}
+
 export type { AiMutatedFlags, AiProvider } from "./ai-models";
+
+export interface AiRunResponse {
+  id: string;
+  status: "running" | "completed" | "error" | "aborted";
+  currentDate: string | null;
+  responseMessage: {
+    id: string;
+    role: "assistant";
+    parts: Array<Record<string, unknown>>;
+  } | null;
+  mutatedTools: string[];
+  mutated: {
+    food: boolean;
+    workout: boolean;
+    goals: boolean;
+    weight: boolean;
+  };
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface AiSettingsResponse {
   configured: boolean;

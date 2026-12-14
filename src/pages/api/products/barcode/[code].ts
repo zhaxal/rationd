@@ -12,7 +12,7 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -24,6 +24,12 @@ export default async function handler(
     return;
   }
 
-  const result = await lookupOrFetchBarcode(user.id, code);
-  res.status(200).json(result);
+  try {
+    const autoSave = req.query.autoSave === "1" || req.query.autoSave === "true";
+    const result = await lookupOrFetchBarcode(user.id, code, { autoSave });
+    res.status(200).json(result);
+  } catch (err) {
+    console.error("[api/products/barcode] lookup error:", err);
+    res.status(500).json({ error: "Failed to lookup barcode" });
+  }
 }

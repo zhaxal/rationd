@@ -869,7 +869,7 @@ export default function FoodTab({
                 </div>
               </div>
 
-              <div className="mt-1 flex items-baseline gap-2">
+              <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                 <span className="num text-4xl font-bold leading-none text-ink">
                   {Math.round(total.calories).toLocaleString()}
                 </span>
@@ -1048,7 +1048,7 @@ export default function FoodTab({
                           relying on the panel's overflow-hidden, which would
                           also clip the actions menu below it. */}
                       <div
-                        className="flex items-baseline justify-between rounded-t border-b px-3 py-1.5"
+                        className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 rounded-t border-b px-3 py-1.5"
                         style={{ borderColor: "var(--line)", background: "var(--panel-2)" }}
                       >
                         <h3 className="text-2xs font-semibold uppercase tracking-wider text-ink-dim">
@@ -1092,9 +1092,9 @@ export default function FoodTab({
                 })}
                 {MEALS.filter((m) => !entries.some((e) => e.mealType === m)).length > 0 &&
                   MEALS.filter((m) => !entries.some((e) => e.mealType === m)).length < MEALS.length && (
-                    <div className="flex items-center justify-between gap-2 px-1 pt-0.5 text-2xs text-ink-faint">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1 pt-0.5 text-2xs text-ink-faint">
                       <span>Add another meal:</span>
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
                         {MEALS.filter((m) => !entries.some((e) => e.mealType === m)).map((m) => (
                           <button
                             key={m}

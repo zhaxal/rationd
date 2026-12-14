@@ -99,13 +99,13 @@ export function LineChart({ data, ariaLabel, color = "var(--accent)", height = 8
   const vals = data.map((d) => d.value);
   const min = Math.min(...vals);
   const max = Math.max(...vals);
-  const range = max - min || 1;
+  const range = max - min;
   const pad = 4;
   const innerH = height - pad * 2;
   const step = 100 / (data.length - 1);
   const at = (i: number, v: number) => ({
     x: i * step,
-    y: pad + innerH - ((v - min) / range) * innerH,
+    y: range === 0 ? pad + innerH / 2 : pad + innerH - ((v - min) / range) * innerH,
   });
 
   const points = data.map((d, i) => { const p = at(i, d.value); return `${p.x},${p.y}`; }).join(" ");

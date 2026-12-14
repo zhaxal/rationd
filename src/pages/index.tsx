@@ -12,7 +12,7 @@ import {
   type Trends,
   type TrendRange,
 } from "@/lib/api-client";
-import { todayStr, shiftDate, stripEnding, weekEnding } from "@/lib/time-client";
+import { todayStr, shiftDate, stripEnding } from "@/lib/time-client";
 import { createLatestRequest } from "@/lib/latest-request";
 import { clearFoodDrafts, clearFoodDraftsUnless } from "@/lib/food-draft";
 import {
@@ -37,6 +37,9 @@ import {
 } from "@/lib/copied";
 import { ToastProvider, useToast } from "@/components/Toast";
 import BottomNav, { type Tab } from "@/components/BottomNav";
+import { clearRestTimerStorage, setRestTimerUser, subscribeRestTimerEnd } from "@/components/RestTimer";
+import { hasPersistedActiveAiRun } from "@/lib/ai-media-store";
+import { setPushAlertsEnabledHint } from "@/lib/push-client";
 import AiChatTab, { clearAiChatHistory } from "@/components/AiChatTab";
 import FoodTab, { type Meal } from "@/components/FoodTab";
 import SettingsTab from "@/components/SettingsTab";
@@ -94,8 +97,16 @@ function Dashboard() {
   const tabParam = typeof router.query.tab === "string" ? router.query.tab : null;
   const tab: Tab =
     tabParam === "workout" || tabParam === "ai" || tabParam === "settings" ? tabParam : "food";
+  const tabRef = useRef<Tab>(tab);
+  useIsomorphicLayoutEffect(() => {
+    tabRef.current = tab;
+  }, [tab]);
+  const [aiStickyMounted, setAiStickyMounted] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const aiMounted = aiStickyMounted || tab === "ai";
+
   const dParam = typeof router.query.d === "string" ? router.query.d : null;
-  const currentDay = todayStr();
+  const [currentDay, setCurrentDay] = useState(() => todayStr());
   // A day navigator that cannot show its selected day is worse than no
   // navigator. The native date field already prevents future choices; this
   // guards links, bookmarks, and hand-edited URLs as well.
@@ -122,7 +133,13 @@ function Dashboard() {
     },
     [],
   );
-  const goTab = useCallback((t: Tab) => writeParams({ tab: t }), [writeParams]);
+  const goTab = useCallback(
+    (t: Tab) => {
+      if (t === "ai" || tabRef.current === "ai") setAiStickyMounted(true);
+      writeParams({ tab: t });
+    },
+    [writeParams],
+  );
 
   useEffect(() => {
     if (router.isReady && dParam !== null && dParam !== date) {
@@ -197,9 +214,16 @@ function Dashboard() {
   const urlCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [trendsReloadSeq, setTrendsReloadSeq] = useState(0);
   const trendsLoadedRef = useRef(false);
+  const trendsOpenRef = useRef(trendsOpen);
+  const prevWeightUnitRef = useRef<string | null>(null);
+  const lastRevalidateAtRef = useRef(0);
   useEffect(() => {
     trendsLoadedRef.current = trends !== null;
   }, [trends]);
+  useEffect(() => {
+    trendsOpenRef.current = trendsOpen;
+  }, [trendsOpen]);
+
   // The bootstrap effect runs once and must not re-run when the day changes, so
   // it reads the current day through a ref rather than closing over it.
   const dateRef = useRef(date);
@@ -220,6 +244,41 @@ function Dashboard() {
     },
     [],
   );
+
+  const refreshTrendsIfNeeded = useCallback(() => {
+    if (trendsOpenRef.current || trendsLoadedRef.current) {
+      setTrendsReloadSeq((n) => n + 1);
+    }
+  }, []);
+
+  const handleWeightLogsChange = useCallback(
+    (next: WeightLog[]) => {
+      setWeightLogs(next);
+      refreshTrendsIfNeeded();
+    },
+    [refreshTrendsIfNeeded],
+  );
+
+  const clearLocalCachesForUser = useCallback(() => {
+    dayReadsRef.current?.invalidate();
+    userIdRef.current = null;
+    setUserId("");
+    setRestTimerUser("");
+    setPushAlertsEnabledHint(false);
+    clearRestTimerStorage();
+    clearSnapshot();
+    clearTray();
+    clearFoodDrafts();
+    clearWorkoutSessionCache();
+    clearAllWorkoutDrafts();
+    clearAiChatHistory();
+    dayCacheRef.current.clear();
+  }, []);
+
+  const redirectToLoginOnUnauthorized = useCallback(() => {
+    clearLocalCachesForUser();
+    void routerRef.current.replace("/login");
+  }, [clearLocalCachesForUser]);
 
   const refreshQuickAdd = useCallback(async () => {
     try {
@@ -318,6 +377,11 @@ function Dashboard() {
         setDaySnapshot(d, rows, sum);
       },
       (error) => {
+        const status = (error as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) {
+          redirectToLoginOnUnauthorized();
+          return;
+        }
         // A same-day refresh failure preserves the reading and labels it stale.
         if (loadedDateRef.current === d && lastLoadedRef.current !== null) {
           setStaleSince(lastLoadedRef.current);
@@ -343,7 +407,7 @@ function Dashboard() {
         setLoadedDate(d);
       },
     );
-  }, [getDayReads, applySummary, setDaySnapshot]);
+  }, [getDayReads, applySummary, setDaySnapshot, redirectToLoginOnUnauthorized]);
 
   const mergeDayTotals = useCallback(
     (rows: { date: string; calories: number; count: number }[]) => {
@@ -365,18 +429,22 @@ function Dashboard() {
       if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
       mergeDayTotals(nutrition);
 
-      // In the background, prefetch entries for the visible week strip days
-      // so clicks across the visible week hydrate from cache immediately.
-      const days = weekEnding(end);
-      for (const d of days) {
-        if (!dayCacheRef.current.has(d)) {
-          api.listEntries(d).then(({ entries: rows }) => {
-            if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
-            api.summary(d).then((sum) => {
-              if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
-              dayCacheRef.current.set(d, { entries: rows, summary: sum });
-            }).catch(() => {});
-          }).catch(() => {});
+      // Prefetch only the immediately adjacent days around the active date so
+      // background wakes stay gentle on mobile networks and Lambda concurrency.
+      const today = todayStr();
+      const neighbors = [shiftDate(dateRef.current, -1), shiftDate(dateRef.current, 1)].filter(
+        (d) => d <= today && !dayCacheRef.current.has(d),
+      );
+      for (const d of neighbors) {
+        try {
+          const [{ entries: rows }, sum] = await Promise.all([
+            api.listEntries(d),
+            api.summary(d),
+          ]);
+          if (stripGenRef.current !== gen || userIdRef.current !== activeUser) return;
+          dayCacheRef.current.set(d, { entries: rows, summary: sum });
+        } catch {
+          // Non-fatal prefetch
         }
       }
     },
@@ -400,6 +468,7 @@ function Dashboard() {
         if (cancelled) return;
         userIdRef.current = user.id;
         setUserId(user.id);
+        setRestTimerUser(user.id);
         // A phone gets handed around. Anything stored for a different account
         // goes before this session can render a byte of it.
         clearSnapshotUnless(user.id);
@@ -409,7 +478,20 @@ function Dashboard() {
         clearWorkoutDraftsUnless(user.id);
         setCopied(readTray(user.id));
         setEmail(user.email);
-        setGoals(g);
+
+        let effectiveGoals = g;
+        const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (browserTz && browserTz !== g.timezone) {
+          try {
+            const { goals: u } = await api.saveGoals({ timezone: browserTz });
+            if (cancelled) return;
+            effectiveGoals = u;
+          } catch {
+            // Non-fatal — keep server goals
+          }
+        }
+        prevWeightUnitRef.current = effectiveGoals.weightUnit;
+        setGoals(effectiveGoals);
         setWeightLogs(logs);
         setFavorites(favs);
         setRecent(rec);
@@ -417,12 +499,17 @@ function Dashboard() {
         setOrigin(window.location.origin);
         setReady(true);
 
-        const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (browserTz && browserTz !== g.timezone) {
-          api.saveGoals({ timezone: browserTz }).then(({ goals: u }) => {
-            if (!cancelled) setGoals(u);
-          }).catch(() => {});
-        }
+        hasPersistedActiveAiRun(user.id)
+          .then((hasRun) => {
+            if (!cancelled && hasRun) setAiStickyMounted(true);
+          })
+          .catch(() => {});
+        api
+          .getPushConfig()
+          .then((cfg) => {
+            if (!cancelled) setPushAlertsEnabledHint(cfg.subscribed);
+          })
+          .catch(() => {});
       } catch (e) {
         if (cancelled) return;
         // Only an auth failure means "log in again". A transient network error
@@ -430,12 +517,7 @@ function Dashboard() {
         // happened — and the login would have failed too.
         const status = (e as { status?: number } | null)?.status;
         if (status === 401 || status === 403) {
-          clearSnapshot();
-          clearTray();
-          clearFoodDrafts();
-          clearWorkoutSessionCache();
-          clearAllWorkoutDrafts();
-          void routerRef.current.replace("/login");
+          redirectToLoginOnUnauthorized();
           return;
         }
 
@@ -446,10 +528,12 @@ function Dashboard() {
         if (snap) {
           userIdRef.current = snap.userId;
           setUserId(snap.userId);
+          setRestTimerUser(snap.userId);
           clearFoodDraftsUnless(snap.userId);
           clearWorkoutSessionCache();
           clearWorkoutDraftsUnless(snap.userId);
           setEmail(snap.email);
+          prevWeightUnitRef.current = snap.goals.weightUnit;
           setGoals(snap.goals);
           setFavorites(snap.favorites);
           setRecent(snap.recent);
@@ -476,7 +560,31 @@ function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [applySummary]);
+  }, [applySummary, redirectToLoginOnUnauthorized]);
+
+  useEffect(() => {
+    if (!ready) return;
+    if (prevWeightUnitRef.current && prevWeightUnitRef.current !== goals.weightUnit) {
+      prevWeightUnitRef.current = goals.weightUnit;
+      void api.listWeight().then(({ logs }) => setWeightLogs(logs)).catch(() => {});
+      refreshTrendsIfNeeded();
+      setWorkoutRefreshKey((k) => k + 1);
+    } else {
+      prevWeightUnitRef.current = goals.weightUnit;
+    }
+  }, [ready, goals.weightUnit, refreshTrendsIfNeeded]);
+
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRestTimerEnd(() => {
+      if (tabRef.current !== "workout") {
+        toast("Rest timer finished", "info", {
+          label: "Workout",
+          onAct: async () => goTab("workout"),
+        });
+      }
+    });
+  }, [ready, goTab, toast]);
 
   useEffect(() => {
     if (!ready || tab !== "food") return;
@@ -510,25 +618,46 @@ function Dashboard() {
     };
   }, [ready, trendsOpen, tabParam, trendRange, trendsReloadSeq, mergeDayTotals]);
 
+  const rollMidnightIfNeeded = useCallback((): { now: string; rolled: boolean; activeDate: string } => {
+    const now = todayStr();
+    const curDate = dateRef.current;
+    if (now !== todayRef.current) {
+      const wasOnToday = curDate === todayRef.current;
+      todayRef.current = now;
+      setCurrentDay(now);
+      if (wasOnToday) {
+        writeParams({ d: now }, "replace");
+        return { now, rolled: true, activeDate: now };
+      }
+      return { now, rolled: true, activeDate: curDate };
+    }
+    return { now, rolled: false, activeDate: curDate };
+  }, [writeParams]);
+
   // An installed PWA is not remounted when it comes back from the background, so
   // without this the screen keeps showing whatever it loaded hours ago — including
   // a day that an AI assistant has since written to. Revalidate whenever we become visible,
   // and roll the date forward if we slept through midnight while sitting on today.
-  const revalidate = useCallback(async () => {
+  const revalidate = useCallback(async (force = false) => {
+    const nowMs = Date.now();
+    if (!force && nowMs - lastRevalidateAtRef.current < 1500) {
+      return;
+    }
+    lastRevalidateAtRef.current = nowMs;
+
     setRefreshing(true);
     try {
-      if (tab === "food") {
-        const now = todayStr();
-        const wasOnToday = date === todayRef.current;
-        todayRef.current = now;
-        const activeDate = wasOnToday && date !== now ? now : date;
+      const { now, rolled, activeDate } = rollMidnightIfNeeded();
+      for (const cachedDate of [...dayCacheRef.current.keys()]) {
+        if (cachedDate !== activeDate) {
+          dayCacheRef.current.delete(cachedDate);
+        }
+      }
+      clearWorkoutSessionCache();
 
-        if (wasOnToday && date !== now) {
-          // Automatic, so replace rather than push — a midnight roll should not
-          // become a back-button step.
-          writeParams({ d: now }, "replace");
-        } else {
-          await loadDay(date);
+      if (tab === "food") {
+        if (!rolled) {
+          await loadDay(activeDate);
         }
 
         const [{ favorites: favs, recent: rec }, { goals: g }, { logs }] = await Promise.all([
@@ -553,7 +682,11 @@ function Dashboard() {
               setTrendsError(e instanceof Error ? e.message : "Could not load trends");
             });
         }
-      } else if (tab === "workout" || tab === "ai") {
+      } else if (tab === "workout") {
+        setWorkoutRefreshKey((k) => k + 1);
+        const { goals: g } = await api.getGoals();
+        setGoals(g);
+      } else if (tab === "ai") {
         const { goals: g } = await api.getGoals();
         setGoals(g);
       } else {
@@ -566,32 +699,42 @@ function Dashboard() {
         setWeightLogs(logs);
         setApiKey(key);
       }
-    } catch {
+    } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 401 || status === 403) {
+        redirectToLoginOnUnauthorized();
+      }
       // A failed background refresh must not replace the data already on screen.
     } finally {
       setRefreshing(false);
     }
-  }, [tab, date, loadDay, loadStrip, mergeDayTotals, trendRange, trendsOpen, writeParams]);
+  }, [tab, rollMidnightIfNeeded, loadDay, loadStrip, mergeDayTotals, trendRange, trendsOpen, redirectToLoginOnUnauthorized]);
 
   useEffect(() => {
     if (!ready) return;
     function onWake() {
-      if (document.visibilityState === "visible") revalidate();
+      if (document.visibilityState === "visible") void revalidate();
     }
     function onOnline() {
-      revalidate();
+      void revalidate(true);
     }
+    const midnightTimer = setInterval(() => {
+      rollMidnightIfNeeded();
+    }, 60_000);
     document.addEventListener("visibilitychange", onWake);
     window.addEventListener("focus", onWake);
+    window.addEventListener("pageshow", onWake);
     // The network coming back is the one event that makes a stale screen
     // fixable without the user doing anything.
     window.addEventListener("online", onOnline);
     return () => {
+      clearInterval(midnightTimer);
       document.removeEventListener("visibilitychange", onWake);
       window.removeEventListener("focus", onWake);
+      window.removeEventListener("pageshow", onWake);
       window.removeEventListener("online", onOnline);
     };
-  }, [ready, revalidate]);
+  }, [ready, revalidate, rollMidnightIfNeeded]);
 
   /** An entry as the tray stores it, so one row and a whole meal agree. */
   function asCopy(e: FoodEntry) {
@@ -633,13 +776,18 @@ function Dashboard() {
 
   async function clearMeal(m: Meal, items: FoodEntry[]) {
     if (items.length === 0) return;
+    const targetDate = date;
     const doomed = [...items];
-    dayCacheRef.current.delete(date);
+    dayCacheRef.current.delete(targetDate);
     try {
       for (const item of doomed) {
         await api.deleteEntry(item.id);
       }
-      await loadDay(date);
+      if (dateRef.current === targetDate) {
+        await loadDay(targetDate);
+      }
+      void loadStrip(stripEnding(targetDate, todayStr()));
+      refreshTrendsIfNeeded();
       toast(
         `Cleared ${m} (${doomed.length} ${doomed.length === 1 ? "entry" : "entries"})`,
         "info",
@@ -666,12 +814,17 @@ function Dashboard() {
                 source: item.source,
               });
             }
-            await loadDay(date);
+            dayCacheRef.current.delete(targetDate);
+            if (dateRef.current === targetDate) {
+              await loadDay(targetDate);
+            }
+            void loadStrip(stripEnding(targetDate, todayStr()));
+            refreshTrendsIfNeeded();
           },
         },
       );
     } catch (e) {
-      void loadDay(date);
+      if (dateRef.current === targetDate) void loadDay(targetDate);
       toast(e instanceof Error ? e.message : "Could not clear meal", "error");
     }
   }
@@ -683,11 +836,16 @@ function Dashboard() {
   }
 
   async function removeEntry(id: string) {
+    const targetDate = date;
     const doomed = entries.find((e) => e.id === id);
-    dayCacheRef.current.delete(date);
+    dayCacheRef.current.delete(targetDate);
     try {
       await api.deleteEntry(id);
-      await loadDay(date);
+      if (dateRef.current === targetDate) {
+        await loadDay(targetDate);
+      }
+      void loadStrip(stripEnding(targetDate, todayStr()));
+      refreshTrendsIfNeeded();
       toast(
         `Deleted ${doomed?.name ?? "entry"}`,
         "info",
@@ -713,7 +871,14 @@ function Dashboard() {
                     quantityUnit: doomed.quantityUnit,
                     source: doomed.source,
                   })
-                  .then(() => loadDay(date));
+                  .then(() => {
+                    dayCacheRef.current.delete(targetDate);
+                    void loadStrip(stripEnding(targetDate, todayStr()));
+                    refreshTrendsIfNeeded();
+                    if (dateRef.current === targetDate) {
+                      return loadDay(targetDate);
+                    }
+                  });
               },
             }
           : undefined,
@@ -730,6 +895,7 @@ function Dashboard() {
     // Use the same guarded read as navigation, including the offline snapshot.
     void loadDay(date);
     void refreshQuickAdd();
+    refreshTrendsIfNeeded();
   }
 
   const mcpUrl = apiKey ? `${origin}/api/mcp?key=${apiKey}` : "";
@@ -769,8 +935,8 @@ function Dashboard() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      // Revoked on the next tick; revoking synchronously races the download.
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      // Revoke asynchronously; 30s accommodates slower Android/iOS PWA download managers.
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
       toast(`Exported ${(blob.size / 1024).toFixed(1)} kB`);
     } catch (e) {
       toast(e instanceof Error ? e.message : "Export failed", "error");
@@ -841,6 +1007,9 @@ function Dashboard() {
         goTab("workout");
       } else if (e.key === "3") {
         e.preventDefault();
+        goTab("ai");
+      } else if (e.key === "4") {
+        e.preventDefault();
         goTab("settings");
       } else if (e.key === "?") {
         e.preventDefault();
@@ -866,16 +1035,7 @@ function Dashboard() {
   async function logout() {
     // Before the request, so a failed logout still leaves nothing readable on
     // the device.
-    dayReadsRef.current?.invalidate();
-    userIdRef.current = null;
-    setUserId("");
-    clearSnapshot();
-    clearTray();
-    clearFoodDrafts();
-    clearWorkoutSessionCache();
-    clearAllWorkoutDrafts();
-    clearAiChatHistory();
-    dayCacheRef.current.clear();
+    clearLocalCachesForUser();
     try {
       await api.logout();
     } catch {
@@ -911,12 +1071,12 @@ function Dashboard() {
   const content = !ready ? (
     <div className={`mx-auto max-w-2xl px-3 pt-3 ${tab === "ai" ? "pb-24" : "pb-32"}`}>
       <DashboardSkeleton date={date} />
-      <BottomNav active={tab} onChange={goTab} />
+      <BottomNav active={tab} onChange={goTab} aiBusy={aiBusy} />
     </div>
   ) : (
     <div className={`mx-auto max-w-2xl px-3 pt-3 ${tab === "ai" ? "pb-24" : "pb-32"}`}>
       <div className="motion-view">
-      <CrossFade transitionKey={tab} classPrefix="motion-tab-fade" timeoutMs={280}>
+      <CrossFade transitionKey={tab === "ai" ? "ai-placeholder" : tab} classPrefix="motion-tab-fade" timeoutMs={280}>
       {tab === "food" && (
         <FoodTab
           date={date}
@@ -924,7 +1084,7 @@ function Dashboard() {
           goTab={goTab}
           goals={goals}
           weightLogs={weightLogs}
-          onWeightLogsChange={setWeightLogs}
+          onWeightLogsChange={handleWeightLogsChange}
           entries={entries}
           summary={summary}
           loadedDate={loadedDate}
@@ -933,7 +1093,10 @@ function Dashboard() {
           refreshing={refreshing}
           lastLoaded={lastLoaded}
           revalidate={revalidate}
-          loadDay={loadDay}
+          loadDay={(d) => {
+            refreshTrendsIfNeeded();
+            return loadDay(d);
+          }}
           updateEntry={updateEntry}
           removeEntry={removeEntry}
           copyEntry={copyEntry}
@@ -993,30 +1156,6 @@ function Dashboard() {
         </>
       )}
 
-      {tab === "ai" && (
-        <AiChatTab
-          userId={userId}
-          date={date}
-          onOpenSettings={() => goTab("settings")}
-          onMutated={(flags) => {
-            if (flags.food) {
-              void loadDay(date);
-              void refreshQuickAdd();
-              void loadStrip(stripEnd);
-            }
-            if (flags.workout) {
-              setWorkoutRefreshKey((k) => k + 1);
-            }
-            if (flags.goals) {
-              void api.getGoals().then(({ goals: g }) => setGoals(g)).catch(() => {});
-            }
-            if (flags.weight) {
-              void api.listWeight().then(({ logs }) => setWeightLogs(logs)).catch(() => {});
-            }
-          }}
-        />
-      )}
-
       {tab === "settings" && (
         <SettingsTab
           email={email}
@@ -1040,6 +1179,44 @@ function Dashboard() {
         />
       )}
       </CrossFade>
+
+      {aiMounted && (
+        <div className={tab === "ai" ? "block" : "hidden"} aria-hidden={tab !== "ai"}>
+          <AiChatTab
+            userId={userId}
+            date={date}
+            isVisible={tab === "ai"}
+            onOpenSettings={() => goTab("settings")}
+            onBusyChange={setAiBusy}
+            onBackgroundComplete={(summaryText) => {
+              toast(summaryText, "info", {
+                label: "View",
+                onAct: async () => goTab("ai"),
+              });
+            }}
+            onMutated={(flags) => {
+              if (flags.food) {
+                dayCacheRef.current.clear();
+                void loadDay(dateRef.current);
+                void refreshQuickAdd();
+                void loadStrip(stripEnding(dateRef.current, todayStr()));
+                refreshTrendsIfNeeded();
+              }
+              if (flags.workout) {
+                clearWorkoutSessionCache();
+                setWorkoutRefreshKey((k) => k + 1);
+              }
+              if (flags.goals) {
+                void api.getGoals().then(({ goals: g }) => setGoals(g)).catch(() => {});
+              }
+              if (flags.weight) {
+                void api.listWeight().then(({ logs }) => setWeightLogs(logs)).catch(() => {});
+                refreshTrendsIfNeeded();
+              }
+            }}
+          />
+        </div>
+      )}
       </div>
 
       {/* Always rendered (not gated on showWorkoutImportModal) so closing it
@@ -1052,6 +1229,7 @@ function Dashboard() {
         onSuccess={(count) => {
           toast(`Successfully imported ${count} workout${count === 1 ? "" : "s"}`);
           setShowWorkoutImportModal(false);
+          clearWorkoutSessionCache();
           setWorkoutRefreshKey((k) => k + 1);
         }}
       />
@@ -1061,7 +1239,7 @@ function Dashboard() {
         onClose={() => setShowShortcuts(false)}
       />
 
-      <BottomNav active={tab} onChange={goTab} />
+      <BottomNav active={tab} onChange={goTab} aiBusy={aiBusy} />
     </div>
   );
 

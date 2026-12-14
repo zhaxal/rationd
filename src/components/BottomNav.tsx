@@ -21,7 +21,15 @@ const TABS: { id: Tab; label: string; Icon: LucideIcon }[] = [
 ];
 
 
-export default function BottomNav({ active, onChange }: { active: Tab; onChange: (t: Tab) => void }) {
+export default function BottomNav({
+  active,
+  onChange,
+  aiBusy = false,
+}: {
+  active: Tab;
+  onChange: (t: Tab) => void;
+  aiBusy?: boolean;
+}) {
   return (
     <nav
       aria-label="Bottom navigation"
@@ -30,6 +38,8 @@ export default function BottomNav({ active, onChange }: { active: Tab; onChange:
         borderColor: "var(--line)",
         background: "color-mix(in srgb, var(--panel) 88%, transparent)",
         paddingBottom: "env(safe-area-inset-bottom)",
+        paddingLeft: "env(safe-area-inset-left)",
+        paddingRight: "env(safe-area-inset-right)",
       }}
     >
       <div className="mx-auto flex max-w-2xl items-stretch justify-around">
@@ -38,15 +48,26 @@ export default function BottomNav({ active, onChange }: { active: Tab; onChange:
           return (
             <button
               key={id}
-              onClick={() => onChange(id)}
+              type="button"
+              onClick={() => {
+                if (!isActive) onChange(id);
+              }}
               aria-current={isActive ? "page" : undefined}
-              className={`motion-nav-tab flex flex-1 flex-col items-center gap-1 py-2.5 text-2xs font-medium tracking-wider transition-colors ${
+              className={`motion-nav-tab relative flex flex-1 flex-col items-center gap-1 py-2.5 text-2xs font-medium tracking-wider transition-colors ${
                 isActive ? "motion-nav-tab--active text-accent" : "text-ink-faint"
               }`}
             >
               {/* Colour and stroke weight carry the state; the system has no
                   indicator bar, pill or underline. */}
-              <Icon size={22} strokeWidth={isActive ? 2.25 : 1.75} aria-hidden="true" />
+              <span className="relative inline-flex">
+                <Icon size={22} strokeWidth={isActive ? 2.25 : 1.75} aria-hidden="true" />
+                {id === "ai" && aiBusy && !isActive && (
+                  <span
+                    aria-label="AI run in progress"
+                    className="absolute -right-1.5 -top-0.5 h-2 w-2 rounded-full bg-accent animate-pulse"
+                  />
+                )}
+              </span>
               {label}
             </button>
           );

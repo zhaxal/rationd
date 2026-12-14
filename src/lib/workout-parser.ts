@@ -44,6 +44,8 @@ export function calculate1RM(weight: number, reps: number): number {
 }
 
 const REPS_ONLY_PATTERN = /^[-*•\s]*(\d+)\s*(?:reps?|r)\b/i;
+const SETS_BY_REPS_AT_WEIGHT =
+  /^(\d+)\s*[xX*×]\s*(\d+)\s*(?:reps?\s*)?@\s*([+-]?\d+(?:\.\d+)?)\s*(kgs?|lbs?)?(.*)$/i;
 
 interface ExtractedSetItem {
   weight: number;
@@ -155,10 +157,53 @@ function tryParseSet(
   return null;
 }
 
+function tryParseMultiSet(
+  line: string,
+  defaultUnit: WeightUnit,
+): ExtractedSetItem[] | null {
+  const clean = line.replace(/^(?:[-*•]|\d+[.)])\s+/, "").trim();
+  const m = clean.match(SETS_BY_REPS_AT_WEIGHT);
+  if (!m) return null;
+
+  const setsCount = parseInt(m[1], 10);
+  const reps = parseInt(m[2], 10);
+  const weight = parseFloat(m[3]);
+  const unitStr = m[4]?.toLowerCase();
+  const rest = m[5] ?? "";
+  if (setsCount < 1 || setsCount > 20 || reps <= 0 || reps > 200 || !Number.isFinite(weight)) {
+    return null;
+  }
+  const unit: WeightUnit = unitStr?.startsWith("lb")
+    ? "lb"
+    : unitStr?.startsWith("kg")
+      ? "kg"
+      : defaultUnit;
+  if (toKg(Math.abs(weight), unit) > 600) return null;
+
+  const isWarmup =
+    /\(w\)/i.test(rest) ||
+    /(?:^|[\s(])(?:warm-?up|wu|w)(?=[\s)]|$)(?!\s*\/)/i.test(rest);
+  const rpeMatch = rest.match(/(?:@|rpe\s*:?)\s*(\d+(?:\.\d+)?)/i);
+  const rpeVal = rpeMatch ? parseFloat(rpeMatch[1]) : undefined;
+  const rpe = rpeVal && rpeVal >= 1 && rpeVal <= 10 ? rpeVal : undefined;
+
+  return Array.from({ length: setsCount }, () => ({
+    weight,
+    unit,
+    reps,
+    isWarmup,
+    isBodyweight: false,
+    rpe,
+  }));
+}
+
 function tryParseCommaSets(
   segment: string,
   defaultUnit: WeightUnit,
 ): ExtractedSetItem[] | null {
+  const multi = tryParseMultiSet(segment, defaultUnit);
+  if (multi) return multi;
+
   const parts = segment.split(",").map((s) => s.trim()).filter(Boolean);
   if (parts.length === 0) return null;
 
@@ -166,6 +211,13 @@ function tryParseCommaSets(
   let lastWeightInfo: { weight: number; unit: WeightUnit; isBodyweight: boolean } | undefined;
 
   for (const part of parts) {
+    const partMulti = tryParseMultiSet(part, defaultUnit);
+    if (partMulti) {
+      const last = partMulti[partMulti.length - 1];
+      lastWeightInfo = { weight: last.weight, unit: last.unit, isBodyweight: last.isBodyweight };
+      results.push(...partMulti);
+      continue;
+    }
     const item = tryParseSet(part, defaultUnit, lastWeightInfo);
     if (!item) return null;
     lastWeightInfo = { weight: item.weight, unit: item.unit, isBodyweight: item.isBodyweight };
@@ -184,6 +236,7 @@ export function isNotesHeading(line: string): boolean {
 export function isSetLine(line: string, defaultUnit: WeightUnit = "kg"): boolean {
   const clean = line.replace(/^(?:[-*•]|\d+[.)])\s+/, "").trim();
   if (!clean) return false;
+  if (tryParseMultiSet(clean, defaultUnit)) return true;
   const commaSets = tryParseCommaSets(clean, defaultUnit);
   if (commaSets && commaSets.length > 0) return true;
   return tryParseSet(clean, defaultUnit) !== null;
@@ -332,8 +385,9 @@ export function parseWorkoutNote(
     }
 
     const norm = normalizeExerciseName(exerciseNameCandidate);
+    const cleanExerciseName = exerciseNameCandidate.replace(/:+$/, "").trim() || exerciseNameCandidate;
     currentExercise = {
-      name: exerciseNameCandidate,
+      name: cleanExerciseName,
       normalized: norm,
       notes: trailingComment,
       sets: [],
@@ -423,7 +477,32 @@ export function parseMultiWorkoutMarkdown(
   const standaloneDateRegex =
     /^(?:date\s*:\s*)?(20\d{2})[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])$/i;
 
-  for (let i = 0; i < lines.length; i++) {
+  let startIdx = 0;
+  // Skip YAML frontmatter block if the document opens with `---`.
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
+    if (closeIdx !== -1) {
+      const fmLines = lines.slice(1, closeIdx);
+      for (const fl of fmLines) {
+        const fmDate = fl.trim().match(/^date\s*:\s*['"]?(20\d{2})[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])['"]?$/i);
+        if (fmDate) {
+          const normalized = `${fmDate[1]}-${fmDate[2]}-${fmDate[3]}`;
+          if (isValidCalendarDate(normalized)) {
+            const titleLine = fmLines.find((t) => /^title\s*:/i.test(t.trim()));
+            const fmTitle = titleLine
+              ? titleLine.trim().replace(/^title\s*:\s*['"]?/i, "").replace(/['"]$/, "").trim()
+              : "Workout";
+            currentSection = { date: normalized, title: fmTitle || "Workout", lines: [] };
+            sections.push(currentSection);
+            break;
+          }
+        }
+      }
+      startIdx = closeIdx + 1;
+    }
+  }
+
+  for (let i = startIdx; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
@@ -450,18 +529,19 @@ export function parseMultiWorkoutMarkdown(
       }
     }
 
+    const standaloneDateMatch = trimmed.match(standaloneDateRegex);
+    if (standaloneDateMatch) {
+      const candidate = `${standaloneDateMatch[1]}-${standaloneDateMatch[2]}-${standaloneDateMatch[3]}`;
+      if (isValidCalendarDate(candidate)) {
+        currentSection = { date: candidate, title: "Workout", lines: [] };
+        sections.push(currentSection);
+        continue;
+      }
+    }
+
     if (currentSection) {
       if (/^---+$/.test(trimmed)) continue;
       currentSection.lines.push(line);
-    } else {
-      const standaloneDateMatch = trimmed.match(standaloneDateRegex);
-      if (standaloneDateMatch) {
-        const candidate = `${standaloneDateMatch[1]}-${standaloneDateMatch[2]}-${standaloneDateMatch[3]}`;
-        if (isValidCalendarDate(candidate)) {
-          currentSection = { date: candidate, title: "Workout", lines: [] };
-          sections.push(currentSection);
-        }
-      }
     }
   }
 

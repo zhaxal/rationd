@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { generateId, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateId, getAuthUser } from "@/lib/get-user";
 import {
   dayBoundsInTz,
   isValidCalendarDate,
@@ -18,7 +18,8 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;

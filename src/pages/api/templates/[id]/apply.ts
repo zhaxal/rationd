@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { generateId, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateId, getAuthUser } from "@/lib/get-user";
 import { isValidCalendarDate, zonedWallToUtc } from "@/lib/time";
 
 export default async function handler(
@@ -13,13 +13,15 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
-  const id = typeof req.query.id === "string" ? req.query.id : "";
+  try {
+    const id = typeof req.query.id === "string" ? req.query.id : "";
   const tpl = id
     ? await db
         .selectFrom("meal_template")
@@ -62,30 +64,34 @@ export default async function handler(
   const consumedAt = zonedWallToUtc(date, "12:00:00.000", user.timezone).toISOString();
   const now = new Date().toISOString();
 
-  await db
-    .insertInto("food_entry")
-    .values(
-      items.map((it) => ({
-        id: generateId(),
-        user_id: user.id,
-        name: String(it.name || ""),
-        calories: Math.round(Number(it.calories) || 0),
-        protein: Number(it.protein) || 0,
-        carbs: Number(it.carbs) || 0,
-        fat: Number(it.fat) || 0,
-        fiber: Number(it.fiber) || 0,
-        sugar: Number(it.sugar) || 0,
-        sodium: Number(it.sodium) || 0,
-        meal_type: String(it.mealType || "snack"),
-        product_id: typeof it.productId === "string" ? it.productId : null,
-        quantity: typeof it.quantity === "number" ? it.quantity : null,
-        quantity_unit: typeof it.quantityUnit === "string" ? it.quantityUnit : null,
-        source: "ui",
-        consumed_at: consumedAt,
-        created_at: now,
-      })),
-    )
-    .execute();
+    await db
+      .insertInto("food_entry")
+      .values(
+        items.map((it) => ({
+          id: generateId(),
+          user_id: user.id,
+          name: String(it.name || ""),
+          calories: Math.round(Number(it.calories) || 0),
+          protein: Number(it.protein) || 0,
+          carbs: Number(it.carbs) || 0,
+          fat: Number(it.fat) || 0,
+          fiber: Number(it.fiber) || 0,
+          sugar: Number(it.sugar) || 0,
+          sodium: Number(it.sodium) || 0,
+          meal_type: String(it.mealType || "snack"),
+          product_id: typeof it.productId === "string" ? it.productId : null,
+          quantity: typeof it.quantity === "number" ? it.quantity : null,
+          quantity_unit: typeof it.quantityUnit === "string" ? it.quantityUnit : null,
+          source: "ui",
+          consumed_at: consumedAt,
+          created_at: now,
+        })),
+      )
+      .execute();
 
-  res.status(200).json({ added: items.length });
+    res.status(200).json({ added: items.length });
+  } catch (error) {
+    console.error("Error in templates/[id]/apply handler:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

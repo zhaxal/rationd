@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { NextApiRequest, NextApiResponse } from "next";
 import bcrypt from "bcryptjs";
-import { db } from "../src/database";
+import { db, dbType } from "../src/database";
 import { generateApiKey, generateId } from "../src/lib/get-user";
 import loginHandler from "../src/pages/api/auth/login";
 
@@ -171,7 +171,7 @@ export async function createTestUser(
       id,
       name: normEmail.split("@")[0] || "user",
       email: normEmail,
-      emailVerified: 0,
+      emailVerified: dbType === "postgres" ? false : 0,
       createdAt: now,
       updatedAt: now,
       api_key: apiKey,

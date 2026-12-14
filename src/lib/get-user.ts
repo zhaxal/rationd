@@ -87,16 +87,107 @@ const FIFTEEN_MINUTES = 15 * 60 * 1000;
 export const clientFailures = new RateLimiter(30, FIFTEEN_MINUTES);
 export const loginFailures = new RateLimiter(10, FIFTEEN_MINUTES);
 
+export function isTrustedProxyEnv(): boolean {
+  const flag = process.env.TRUST_PROXY?.trim().toLowerCase();
+  if (flag === "1" || flag === "true") return true;
+  if (flag === "0" || flag === "false") return false;
+  return Boolean(
+    process.env.AMPLIFY_BACKEND_URL ||
+      process.env.AMPLIFY_BACKEND_BRANCH_ARN ||
+      process.env.AMPLIFY_APP_URL,
+  );
+}
+
+function stripIpPort(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    if (end > 0) return trimmed.slice(1, end);
+  }
+  const parts = trimmed.split(":");
+  if (parts.length === 2 && /^\d+$/.test(parts[1])) {
+    return parts[0];
+  }
+  return trimmed;
+}
+
 export function clientIp(req: IncomingMessage): string {
-  if (process.env.TRUST_PROXY !== "false") {
+  const trustProxy = isTrustedProxyEnv();
+  if (trustProxy) {
+    const cfViewer = req.headers["cloudfront-viewer-address"];
+    const cfRaw = Array.isArray(cfViewer) ? cfViewer[0] : cfViewer;
+    if (typeof cfRaw === "string" && cfRaw.trim()) {
+      const clean = stripIpPort(cfRaw);
+      if (clean) return clean;
+    }
+
+    const realIp = req.headers["x-real-ip"];
+    const realRaw = Array.isArray(realIp) ? realIp[0] : realIp;
+    if (typeof realRaw === "string" && realRaw.trim()) {
+      return realRaw.trim();
+    }
+
     const xff = req.headers["x-forwarded-for"];
-    const raw = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+    const raw = Array.isArray(xff) ? xff[0] : xff;
     if (typeof raw === "string" && raw.trim()) {
       const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
-      if (parts.length > 0) return parts[parts.length - 1];
+      if (parts.length > 0) return parts[0];
     }
   }
   return req.socket?.remoteAddress || "unknown";
+}
+
+// ── CSRF origin check ─────────────────────────────────────────────────────
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+export function checkSameOriginCsrf(req: NextApiRequest, res: NextApiResponse): boolean {
+  const method = (req.method || "GET").toUpperCase();
+  if (SAFE_METHODS.has(method)) return true;
+  if (extractBearer(req)) return true;
+
+  const originHeader = req.headers.origin;
+  if (typeof originHeader !== "string" || !originHeader.trim()) {
+    return true;
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    res.status(403).json({ error: "Invalid Origin header" });
+    return false;
+  }
+
+  const allowedHosts = new Set<string>();
+  const reqHost = req.headers.host?.trim().toLowerCase();
+  if (reqHost) allowedHosts.add(reqHost);
+
+  if (isTrustedProxyEnv()) {
+    const xfhRaw = req.headers["x-forwarded-host"];
+    const xfh = (Array.isArray(xfhRaw) ? xfhRaw[0] : xfhRaw)?.split(",")[0]?.trim().toLowerCase();
+    if (xfh) allowedHosts.add(xfh);
+  }
+
+  for (const envUrl of [
+    process.env.PUBLIC_ORIGIN,
+    process.env.BETTER_AUTH_URL,
+    process.env.AMPLIFY_APP_URL,
+  ]) {
+    if (!envUrl) continue;
+    try {
+      allowedHosts.add(new URL(envUrl.trim()).host.toLowerCase());
+    } catch {
+      // ignore invalid
+    }
+  }
+
+  if (allowedHosts.size > 0 && !allowedHosts.has(parsedOrigin.host.toLowerCase())) {
+    res.status(403).json({ error: "Cross-origin request forbidden" });
+    return false;
+  }
+  return true;
 }
 
 // ── Registration gating ───────────────────────────────────────────────────
@@ -128,23 +219,36 @@ export function inviteCodeMatches(candidate: unknown): boolean {
 
 // ── Session & API key resolution ──────────────────────────────────────────
 
-function extractBearer(req: IncomingMessage): string | null {
+export function extractBearer(req: IncomingMessage): string | null {
   const authHeader = req.headers.authorization;
   if (typeof authHeader !== "string") return null;
   const m = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   return m ? m[1].trim() : null;
 }
 
-export async function getAuthUser(req: IncomingMessage): Promise<AuthUser | null> {
-  const session = await auth.api.getSession({
+export async function getAuthUser(
+  req: IncomingMessage,
+  res?: NextApiResponse,
+): Promise<AuthUser | null> {
+  if (res && !res.getHeader("Cache-Control")) {
+    res.setHeader("Cache-Control", "private, no-store");
+  }
+
+  const sessionResult = await auth.api.getSession({
     headers: fromNodeHeaders(req.headers),
+    returnHeaders: true,
   });
 
-  if (session?.user?.id) {
+  if (res && sessionResult?.headers) {
+    forwardAuthCookies(sessionResult.headers, res);
+  }
+
+  const sessionUser = sessionResult?.response?.user;
+  if (sessionUser?.id) {
     const user = await db
       .selectFrom("user")
       .selectAll()
-      .where("id", "=", session.user.id)
+      .where("id", "=", sessionUser.id)
       .executeTakeFirst();
     if (user) return user;
   }

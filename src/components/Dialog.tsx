@@ -85,7 +85,14 @@ function getPortalServerSnapshot() {
 }
 
 let activeDialogCount = 0;
+const openDialogStack: string[] = [];
+let savedScrollY = 0;
 let savedBodyOverflow = "";
+let savedBodyPosition = "";
+let savedBodyTop = "";
+let savedBodyLeft = "";
+let savedBodyRight = "";
+let savedBodyWidth = "";
 let savedBackgroundState: Array<{
   node: HTMLElement;
   inert: boolean;
@@ -114,10 +121,12 @@ export function Dialog({
     getPortalServerSnapshot,
   );
   const { rendered, closing, onAnimationEnd } = useAnimatedDisclosure(open, 220);
+  const dialogInstanceId = useId();
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const backdropPointerDownRef = useRef(false);
   const onCloseRef = useRef(onClose);
 
   useEffect(() => {
@@ -132,10 +141,21 @@ export function Dialog({
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
+    openDialogStack.push(dialogInstanceId);
+
     if (activeDialogCount === 0) {
+      savedScrollY = window.scrollY;
       savedBodyOverflow = document.body.style.overflow;
+      savedBodyPosition = document.body.style.position;
+      savedBodyTop = document.body.style.top;
+      savedBodyLeft = document.body.style.left;
+      savedBodyRight = document.body.style.right;
+      savedBodyWidth = document.body.style.width;
       savedBackgroundState = Array.from(document.body.children)
-        .filter((node): node is HTMLElement => node instanceof HTMLElement && node !== portalRoot)
+        .filter(
+          (node): node is HTMLElement =>
+            node instanceof HTMLElement && node !== portalRoot && node.id !== "app-toast-root",
+        )
         .map((node) => ({
           node,
           inert: node.inert,
@@ -143,6 +163,11 @@ export function Dialog({
         }));
 
       document.body.style.overflow = "hidden";
+      document.body.style.position = "fixed";
+      document.body.style.top = `-${savedScrollY}px`;
+      document.body.style.left = "0";
+      document.body.style.right = "0";
+      document.body.style.width = "100%";
       for (const item of savedBackgroundState) {
         item.node.inert = true;
         item.node.setAttribute("aria-hidden", "true");
@@ -156,6 +181,7 @@ export function Dialog({
     });
 
     function onKeyDown(event: KeyboardEvent) {
+      if (openDialogStack[openDialogStack.length - 1] !== dialogInstanceId) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -195,9 +221,17 @@ export function Dialog({
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
+      const stackIdx = openDialogStack.lastIndexOf(dialogInstanceId);
+      if (stackIdx >= 0) openDialogStack.splice(stackIdx, 1);
       activeDialogCount = Math.max(0, activeDialogCount - 1);
       if (activeDialogCount === 0) {
         document.body.style.overflow = savedBodyOverflow;
+        document.body.style.position = savedBodyPosition;
+        document.body.style.top = savedBodyTop;
+        document.body.style.left = savedBodyLeft;
+        document.body.style.right = savedBodyRight;
+        document.body.style.width = savedBodyWidth;
+        window.scrollTo(0, savedScrollY);
         for (const item of savedBackgroundState) {
           item.node.inert = item.inert;
           if (item.ariaHidden === null) item.node.removeAttribute("aria-hidden");
@@ -207,7 +241,7 @@ export function Dialog({
       }
       previousFocus?.focus();
     };
-  }, [active, initialFocusRef, portalRoot]);
+  }, [active, dialogInstanceId, initialFocusRef, portalRoot]);
 
   if (!rendered || !portalRoot) return null;
 
@@ -228,7 +262,16 @@ export function Dialog({
     <div
       className={`motion-dialog-scrim ${closing ? "motion-dialog-scrim--closing" : ""} fixed inset-0 z-[60] flex ${overlayClass}`}
       onPointerDown={(event) => {
-        if (closeOnBackdrop && event.target === event.currentTarget) onClose();
+        backdropPointerDownRef.current =
+          closeOnBackdrop && event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const shouldClose =
+          backdropPointerDownRef.current &&
+          closeOnBackdrop &&
+          event.target === event.currentTarget;
+        backdropPointerDownRef.current = false;
+        if (shouldClose) onClose();
       }}
     >
       <div
@@ -248,7 +291,14 @@ export function Dialog({
       >
         <header
           className="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2.5"
-          style={{ borderColor: "var(--line)", background: "var(--panel-2)" }}
+          style={{
+            borderColor: "var(--line)",
+            background: "var(--panel-2)",
+            paddingTop:
+              variant === "fullscreen"
+                ? "calc(0.625rem + env(safe-area-inset-top))"
+                : undefined,
+          }}
         >
           <div className="min-w-0">
             {/* Every other header in the system is uppercase with tracking;

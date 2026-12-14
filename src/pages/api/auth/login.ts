@@ -2,7 +2,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { APIError } from "better-auth/api";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth } from "@/lib/auth";
-import { clientIp, forwardAuthCookies, loginFailures } from "@/lib/get-user";
+import { checkSameOriginCsrf, clientIp, forwardAuthCookies, loginFailures } from "@/lib/get-user";
 
 interface LoginBody {
   email?: string;
@@ -17,6 +17,7 @@ export default async function handler(
 
   switch (method) {
     case "POST": {
+      if (!checkSameOriginCsrf(req, res)) return;
       try {
         const body = (req.body || {}) as LoginBody;
         const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -45,7 +46,6 @@ export default async function handler(
           loginFailures.reset(failKey);
           forwardAuthCookies(authHeaders, res);
           res.status(200).json({
-            token: response.token,
             user: {
               id: response.user.id,
               email: response.user.email,

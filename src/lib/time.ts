@@ -1,8 +1,22 @@
 // Timezone-aware date helpers built on the Intl API (no dependency, DST-safe).
 
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeTz(timeZone?: string): string {
+  return timeZone && isValidTimeZone(timeZone) ? timeZone : "UTC";
+}
+
 function tzOffsetMs(date: Date, timeZone: string): number {
+  const tz = safeTz(timeZone);
   const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone,
+    timeZone: tz,
     hour12: false,
     year: "numeric",
     month: "2-digit",
@@ -44,8 +58,13 @@ export function isValidCalendarDate(dateStr: string): boolean {
 }
 
 export function shiftCalendarDate(dateStr: string, days: number): string {
+  if (!isValidCalendarDate(dateStr)) return dateStr;
   const [y, m, d] = dateStr.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+  const shifted = new Date(Date.UTC(y, m - 1, d + days));
+  const sy = shifted.getUTCFullYear();
+  if (sy < 1) return "0001-01-01";
+  if (sy > 9999) return "9999-12-31";
+  return shifted.toISOString().slice(0, 10);
 }
 
 export const shiftDate = shiftCalendarDate;
@@ -55,10 +74,12 @@ export function zonedWallToUtc(
   timeStr: string,
   timeZone: string,
 ): Date {
+  const tz = safeTz(timeZone);
   const naive = new Date(`${dateStr}T${timeStr}Z`).getTime();
-  const off1 = tzOffsetMs(new Date(naive), timeZone);
+  if (!Number.isFinite(naive)) return new Date(NaN);
+  const off1 = tzOffsetMs(new Date(naive), tz);
   let utc = naive - off1;
-  const off2 = tzOffsetMs(new Date(utc), timeZone);
+  const off2 = tzOffsetMs(new Date(utc), tz);
   if (off2 !== off1) utc = naive - off2;
   return new Date(utc);
 }
@@ -67,18 +88,20 @@ export function dayBoundsInTz(
   dateStr: string,
   timeZone: string,
 ): { start: Date; end: Date } {
-  const start = zonedWallToUtc(dateStr, "00:00:00.000", timeZone);
-  const endDate = new Date(`${dateStr}T00:00:00.000Z`);
-  endDate.setUTCDate(endDate.getUTCDate() + 1);
-  const nextDayStr = endDate.toISOString().slice(0, 10);
-  const end = zonedWallToUtc(nextDayStr, "00:00:00.000", timeZone);
+  const tz = safeTz(timeZone);
+  // Start slightly past midnight when computing wall boundary so spring-forward
+  // midnight-missing zones (e.g. America/Sao_Paulo 00:00->01:00) map cleanly.
+  const start = zonedWallToUtc(dateStr, "00:00:00.000", tz);
+  const nextDayStr = shiftCalendarDate(dateStr, 1);
+  const end = zonedWallToUtc(nextDayStr, "00:00:00.000", tz);
   return { start, end };
 }
 
 export function localDateInTz(date: Date | string, timeZone: string): string {
+  const tz = safeTz(timeZone);
   const d = typeof date === "string" ? new Date(date) : date;
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
+    timeZone: tz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -88,9 +111,10 @@ export function localDateInTz(date: Date | string, timeZone: string): string {
 export const dateInTz = localDateInTz;
 
 export function localTimeInTz(date: Date | string, timeZone: string): string {
+  const tz = safeTz(timeZone);
   const d = typeof date === "string" ? new Date(date) : date;
   const hms = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
+    timeZone: tz,
     hour12: false,
     hour: "2-digit",
     minute: "2-digit",
@@ -102,15 +126,6 @@ export function localTimeInTz(date: Date | string, timeZone: string): string {
 
 export function todayInTz(timeZone: string): string {
   return localDateInTz(new Date(), timeZone);
-}
-
-export function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function todayStr(): string {

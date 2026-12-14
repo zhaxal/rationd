@@ -25,6 +25,30 @@ export interface Account {
   userId: string;
 }
 
+export interface AiAttachment {
+  byte_size: number;
+  created_at: string;
+  data_base64: string;
+  expires_at: string;
+  filename: string | null;
+  id: string;
+  media_type: string;
+  user_id: string;
+}
+
+export interface AiChatRun {
+  created_at: string;
+  current_date: string | null;
+  error_message: string | null;
+  id: string;
+  mutated_scopes_json: Generated<string>;
+  request_messages_json: string;
+  response_message_json: string | null;
+  status: Generated<string>;
+  updated_at: string;
+  user_id: string;
+}
+
 export interface AiSettings {
   api_key_enc: string;
   base_url: string | null;
@@ -143,6 +167,27 @@ export interface User {
   weight_unit: Generated<string>;
 }
 
+export interface PushSubscriptionRow {
+  auth: string;
+  created_at: string;
+  endpoint: string;
+  id: string;
+  p256dh: string;
+  updated_at: string;
+  user_agent: string | null;
+  user_id: string;
+}
+
+export interface RestTimerSchedule {
+  external_job_id: string | null;
+  fire_at: string;
+  status: Generated<string>;
+  timer_id: string;
+  total_seconds: number;
+  updated_at: string;
+  user_id: string;
+}
+
 export interface Verification {
   createdAt: string | null;
   expiresAt: string;
@@ -197,12 +242,16 @@ export interface WorkoutSet {
 
 export interface DB {
   account: Account;
+  ai_attachment: AiAttachment;
+  ai_chat_run: AiChatRun;
   ai_settings: AiSettings;
   exercise: Exercise;
   favorite: Favorite;
   food_entry: FoodEntry;
   meal_template: MealTemplate;
   product: Product;
+  push_subscription: PushSubscriptionRow;
+  rest_timer_schedule: RestTimerSchedule;
   session: Session;
   user: User;
   verification: Verification;

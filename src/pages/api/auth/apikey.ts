@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { generateApiKey, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateApiKey, getAuthUser } from "@/lib/get-user";
 
 export default async function handler(
   req: NextApiRequest,
@@ -8,7 +8,8 @@ export default async function handler(
 ) {
   const { method } = req;
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;

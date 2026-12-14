@@ -4,6 +4,27 @@ import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { db, dbType } from "@/database";
 
+function resolveBaseUrl(): string | undefined {
+  const candidates = [
+    process.env.BETTER_AUTH_URL,
+    process.env.PUBLIC_ORIGIN,
+    process.env.AMPLIFY_APP_URL,
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    try {
+      return new URL(trimmed).origin;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (process.env.NODE_ENV !== "production") {
+    return "http://localhost:3000";
+  }
+  return undefined;
+}
+
 function resolveTrustedOrigins(): string[] | undefined {
   const origins = [
     process.env.PUBLIC_ORIGIN,
@@ -14,6 +35,19 @@ function resolveTrustedOrigins(): string[] | undefined {
     .map((v) => v.trim())
     .filter(Boolean);
   return origins.length > 0 ? Array.from(new Set(origins)) : undefined;
+}
+
+function resolveUseSecureCookies(baseURL: string | undefined): boolean | undefined {
+  if (process.env.ALLOW_INSECURE_COOKIES === "1" || process.env.ALLOW_INSECURE_COOKIES === "true") {
+    return false;
+  }
+  if (baseURL) {
+    return baseURL.startsWith("https://");
+  }
+  if (process.env.NODE_ENV === "production") {
+    return true;
+  }
+  return false;
 }
 
 export function resolveAuthSecret(): string {
@@ -35,10 +69,20 @@ function inviteMatches(candidate: unknown, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+const resolvedBaseUrl = resolveBaseUrl();
+const resolvedSecureCookies = resolveUseSecureCookies(resolvedBaseUrl);
+
 export const auth = betterAuth({
-  database: { db, type: dbType },
+  baseURL: resolvedBaseUrl,
+  database: { db, type: dbType, transaction: true },
   secret: resolveAuthSecret(),
   trustedOrigins: resolveTrustedOrigins(),
+  advanced: {
+    useSecureCookies: resolvedSecureCookies,
+    ipAddress: {
+      ipAddressHeaders: ["cloudfront-viewer-address", "x-real-ip", "cf-connecting-ip"],
+    },
+  },
   emailAndPassword: {
     enabled: true,
     autoSignIn: true,

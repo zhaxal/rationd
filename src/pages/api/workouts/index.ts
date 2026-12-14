@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 import { dayBoundsInTz, isValidCalendarDate } from "@/lib/time";
 import { isWeightUnit, type WeightUnit } from "@/lib/units";
 import {
@@ -15,7 +15,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -25,45 +26,51 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const dateParam = typeof req.query.date === "string" ? req.query.date : "";
-      if (!dateParam) {
-        res.status(400).json({ error: "date parameter is required (YYYY-MM-DD)" });
-        return;
-      }
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || !isValidCalendarDate(dateParam)) {
-        res.status(422).json({ error: "date must be a valid YYYY-MM-DD calendar date" });
-        return;
-      }
-
-      const { start, end } = dayBoundsInTz(dateParam, user.timezone);
-      const row = await db
-        .selectFrom("workout")
-        .select(["id", "date"])
-        .where("user_id", "=", user.id)
-        .where("date", ">=", start.toISOString())
-        .where("date", "<", end.toISOString())
-        .orderBy("created_at", "desc")
-        .executeTakeFirst();
-
-      const workout = row ? await loadSerializedWorkout(db, row.id) : null;
-      const exerciseStats: Record<string, unknown> = {};
-
-      if (workout && workout.exercises.length > 0) {
-        const summaries = await getExerciseSummariesBatch(
-          user.id,
-          workout.exercises.map((we) => we.exercise),
-          new Date(workout.date),
-          displayUnit,
-          user.timezone,
-        );
-        for (const we of workout.exercises) {
-          const s = summaries[we.exerciseId];
-          if (s) exerciseStats[we.exercise.normalized] = s;
+      try {
+        const dateParam = typeof req.query.date === "string" ? req.query.date : "";
+        if (!dateParam) {
+          res.status(400).json({ error: "date parameter is required (YYYY-MM-DD)" });
+          return;
         }
-      }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || !isValidCalendarDate(dateParam)) {
+          res.status(422).json({ error: "date must be a valid YYYY-MM-DD calendar date" });
+          return;
+        }
 
-      res.status(200).json({ workout, exerciseStats });
-      return;
+        const { start, end } = dayBoundsInTz(dateParam, user.timezone);
+        const row = await db
+          .selectFrom("workout")
+          .select(["id", "date"])
+          .where("user_id", "=", user.id)
+          .where("date", ">=", start.toISOString())
+          .where("date", "<", end.toISOString())
+          .orderBy("created_at", "desc")
+          .executeTakeFirst();
+
+        const workout = row ? await loadSerializedWorkout(db, row.id) : null;
+        const exerciseStats: Record<string, unknown> = {};
+
+        if (workout && workout.exercises.length > 0) {
+          const summaries = await getExerciseSummariesBatch(
+            user.id,
+            workout.exercises.map((we) => we.exercise),
+            new Date(workout.date),
+            displayUnit,
+            user.timezone,
+          );
+          for (const we of workout.exercises) {
+            const s = summaries[we.exerciseId];
+            if (s) exerciseStats[we.exercise.normalized] = s;
+          }
+        }
+
+        res.status(200).json({ workout, exerciseStats });
+        return;
+      } catch (error) {
+        console.error("Error in workouts GET handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+        return;
+      }
     }
 
     case "POST": {
@@ -80,6 +87,10 @@ export default async function handler(
           return;
         }
         const rawNote = typeof b.rawNote === "string" ? b.rawNote : "";
+        if (!rawNote.trim()) {
+          res.status(422).json({ error: "rawNote cannot be empty" });
+          return;
+        }
         if (rawNote.length > 50_000) {
           res.status(422).json({ error: "rawNote exceeds 50,000 characters" });
           return;
@@ -127,47 +138,53 @@ export default async function handler(
     }
 
     case "DELETE": {
-      const id = typeof req.query.id === "string" ? req.query.id : "";
-      const dateParam = typeof req.query.date === "string" ? req.query.date : "";
+      try {
+        const id = typeof req.query.id === "string" ? req.query.id : "";
+        const dateParam = typeof req.query.date === "string" ? req.query.date : "";
 
-      if (!id && !dateParam) {
-        res.status(400).json({ error: "id or date parameter is required" });
-        return;
-      }
+        if (!id && !dateParam) {
+          res.status(400).json({ error: "id or date parameter is required" });
+          return;
+        }
 
-      if (id) {
+        if (id) {
+          const deleted = await db
+            .deleteFrom("workout")
+            .where("id", "=", id)
+            .where("user_id", "=", user.id)
+            .returning("id")
+            .executeTakeFirst();
+          if (!deleted) {
+            res.status(404).json({ error: "Workout not found" });
+            return;
+          }
+          res.status(200).json({ ok: true });
+          return;
+        }
+
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || !isValidCalendarDate(dateParam)) {
+          res.status(422).json({ error: "date must be a valid YYYY-MM-DD calendar date" });
+          return;
+        }
+        const { start, end } = dayBoundsInTz(dateParam, user.timezone);
         const deleted = await db
           .deleteFrom("workout")
-          .where("id", "=", id)
           .where("user_id", "=", user.id)
+          .where("date", ">=", start.toISOString())
+          .where("date", "<", end.toISOString())
           .returning("id")
-          .executeTakeFirst();
-        if (!deleted) {
+          .execute();
+        if (deleted.length === 0) {
           res.status(404).json({ error: "Workout not found" });
           return;
         }
         res.status(200).json({ ok: true });
         return;
-      }
-
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam) || !isValidCalendarDate(dateParam)) {
-        res.status(422).json({ error: "date must be a valid YYYY-MM-DD calendar date" });
+      } catch (error) {
+        console.error("Error in workouts DELETE handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
         return;
       }
-      const { start, end } = dayBoundsInTz(dateParam, user.timezone);
-      const deleted = await db
-        .deleteFrom("workout")
-        .where("user_id", "=", user.id)
-        .where("date", ">=", start.toISOString())
-        .where("date", "<", end.toISOString())
-        .returning("id")
-        .execute();
-      if (deleted.length === 0) {
-        res.status(404).json({ error: "Workout not found" });
-        return;
-      }
-      res.status(200).json({ ok: true });
-      return;
     }
 
     default:

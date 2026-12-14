@@ -75,7 +75,7 @@ export default function TdeeCard({ goals, latestWeight, onApply }: Props) {
       carbs,
       fat,
       sex,
-      birthYear: currentYear - ageN,
+      birthYear: currentYear - Math.round(ageN),
       heightCm: Math.round(heightCm),
     });
   }
@@ -105,6 +105,7 @@ export default function TdeeCard({ goals, latestWeight, onApply }: Props) {
             type="number"
             min={1}
             max={currentYear - 1900}
+            step={1}
             value={age}
             onChange={(e) => setAge(e.target.value)}
             placeholder="years"

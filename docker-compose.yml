@@ -6,8 +6,17 @@ services:
     environment:
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
       JWT_SECRET: ${JWT_SECRET:-}
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY:-}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-}
+      ALLOW_INSECURE_COOKIES: ${ALLOW_INSECURE_COOKIES:-0}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
       DATABASE_URL: ${DATABASE_URL:-file:/app/data/diet.db}
       INVITE_CODE: ${INVITE_CODE:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:noreply@rationd.app}
+      PUSH_DISPATCH_SECRET: ${PUSH_DISPATCH_SECRET:-}
+      QSTASH_TOKEN: ${QSTASH_TOKEN:-}
     volumes:
       - diet_data:/app/data
     networks:

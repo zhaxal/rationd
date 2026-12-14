@@ -3,7 +3,9 @@ import { APIError } from "better-auth/api";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth } from "@/lib/auth";
 import {
+  checkSameOriginCsrf,
   clientIp,
+  extractBearer,
   forwardAuthCookies,
   getAuthUser,
   loginFailures,
@@ -22,8 +24,14 @@ export default async function handler(
 
   switch (method) {
     case "POST": {
+      if (!checkSameOriginCsrf(req, res)) return;
       try {
-        const user = await getAuthUser(req);
+        if (extractBearer(req)) {
+          res.status(401).json({ error: "Cookie session required to change password" });
+          return;
+        }
+
+        const user = await getAuthUser(req, res);
         if (!user) {
           res.status(401).json({ error: "Unauthorized" });
           return;
@@ -66,13 +74,23 @@ export default async function handler(
           return;
         } catch (err) {
           if (err instanceof APIError) {
-            const hit = loginFailures.hit(failKey);
-            if (!hit.allowed) {
-              res.setHeader("Retry-After", String(hit.retryAfterSec));
-              res.status(429).json({ error: "Too many failed attempts — try again later" });
+            const code = (err.body as { code?: string } | undefined)?.code || "";
+            const msg = (err.message || "").toLowerCase();
+            if (code === "INVALID_PASSWORD" || msg.includes("invalid password") || err.statusCode === 400 && msg.includes("password")) {
+              const hit = loginFailures.hit(failKey);
+              if (!hit.allowed) {
+                res.setHeader("Retry-After", String(hit.retryAfterSec));
+                res.status(429).json({ error: "Too many failed attempts — try again later" });
+                return;
+              }
+              res.status(403).json({ error: "Current password is incorrect" });
               return;
             }
-            res.status(403).json({ error: "Current password is incorrect" });
+            if (err.statusCode === 401) {
+              res.status(401).json({ error: "Cookie session required to change password" });
+              return;
+            }
+            res.status(422).json({ error: err.message || "Could not change password" });
             return;
           }
           throw err;

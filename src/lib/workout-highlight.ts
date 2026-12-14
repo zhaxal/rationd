@@ -21,11 +21,11 @@ export interface NoteToken {
 
 const SET_SCANNER = new RegExp(
   [
-    "(?<tag>\\((?:w|warm-?up)\\)|\\bwarm-?up\\b)",
+    "(?<tag>\\((?:w|warm-?up)\\)|(?:(?<=\\s)|^)(?:warm-?up|wu|w)(?=[\\s)]|$))",
     "(?<rpe>(?:@|\\brpe\\s*:?\\s*)\\d+(?:\\.\\d+)?)",
     "(?<bw>\\bbody\\s*weight\\b|\\b(?:bw|bodyweight)\\b)",
-    "(?<num>[+-]?\\d+(?:\\.\\d+)?)(?<unit>\\s*(?:kgs?|lbs?))?",
-    "(?<sep>(?<![A-Za-z])[xX](?![A-Za-z])|[*×])",
+    "(?<num>[+-]?\\d+(?:\\.\\d+)?)(?<unit>\\s*(?:kgs?|lbs?|reps?|r\\b))?",
+    "(?<sep>(?<![A-Za-z])[xX](?![A-Za-z])|[*×@])",
     "(?<repword>\\breps?\\b)",
   ].join("|"),
   "gi",
@@ -50,6 +50,7 @@ class TokenLine {
 }
 
 function tokenizeSetSegment(segment: string, line: TokenLine): void {
+  const multiAtIdx = segment.search(/\d+\s*[xX*×]\s*\d+\s*@\s*[+-]?\d/);
   const separatorIndex = segment.search(/(?<![A-Za-z])[xX](?![A-Za-z])|[*×]/);
   let cursor = 0;
 
@@ -59,7 +60,17 @@ function tokenizeSetSegment(segment: string, line: TokenLine): void {
     const groups = match.groups ?? {};
 
     if (groups.num !== undefined) {
-      const isReps = separatorIndex === -1 ? !groups.unit : index > separatorIndex;
+      let isReps: boolean;
+      if (multiAtIdx !== -1) {
+        const atPos = segment.indexOf("@", multiAtIdx);
+        isReps = index < atPos;
+      } else {
+        const unitTrimmed = groups.unit?.trim().toLowerCase() ?? "";
+        isReps =
+          unitTrimmed === "r" ||
+          unitTrimmed.startsWith("rep") ||
+          (separatorIndex === -1 ? !groups.unit : index > separatorIndex);
+      }
       line.push(groups.num, isReps ? "reps" : "weight");
       if (groups.unit) line.push(groups.unit, "unit");
     } else if (groups.bw !== undefined) {

@@ -14,7 +14,7 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -41,14 +41,19 @@ export default async function handler(
     return;
   }
 
-  const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
-  const progress = await getWorkoutMuscleProgress(
-    user.id,
-    displayUnit,
-    user.timezone,
-    dateParam,
-    days,
-  );
+  try {
+    const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
+    const progress = await getWorkoutMuscleProgress(
+      user.id,
+      displayUnit,
+      user.timezone,
+      dateParam,
+      days,
+    );
 
-  res.status(200).json({ progress });
+    res.status(200).json({ progress });
+  } catch (error) {
+    console.error("Error in workouts/progress handler:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

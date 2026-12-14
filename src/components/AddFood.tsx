@@ -181,6 +181,7 @@ export default function AddFood({
   const [composerOpen, setComposerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingAux, setSavingAux] = useState(false);
+  const savingRef = useRef(false);
   const hasDraft = !!(q || name || amount || Object.values(vals).some((v) => v !== ""));
   const isComposing = Boolean(name.trim() || vals.calories.trim() || origin || showManual);
 
@@ -236,17 +237,18 @@ export default function AddFood({
   }, [batchSelection]);
 
   async function logBatch() {
-    if (batchSelection.size === 0) return;
+    if (batchSelection.size === 0 || savingRef.current) return;
     if (!mealConfirmed) {
       toast("Choose a meal before logging this day", "info");
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     let loggedCount = 0;
     try {
-      const items = Array.from(batchSelection.values());
+      const entries = Array.from(batchSelection.entries());
       const settled = await Promise.allSettled(
-        items.map((it) =>
+        entries.map(([, it]) =>
           api.createEntry({
             name: it.name,
             calories: it.calories,
@@ -266,8 +268,8 @@ export default function AddFood({
       );
       const succeeded = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
       loggedCount = succeeded.length;
-      if (succeeded.length === items.length) {
-        toast(`Added ${items.length} items to ${meal}`, "success", {
+      if (succeeded.length === entries.length) {
+        toast(`Added ${entries.length} items to ${meal}`, "success", {
           label: "Undo all",
           onAct: async () => {
             await Promise.all(succeeded.map((r) => api.deleteEntry(r.entry.id)));
@@ -277,8 +279,18 @@ export default function AddFood({
         setBatchSelection(new Map());
         setBatchMode(false);
       } else if (succeeded.length > 0) {
+        // Keep only the items that failed so retrying never duplicates already-logged entries.
+        setBatchSelection((prev) => {
+          const next = new Map(prev);
+          settled.forEach((res, idx) => {
+            if (res.status === "fulfilled") {
+              next.delete(entries[idx][0]);
+            }
+          });
+          return next;
+        });
         toast(
-          `Logged ${succeeded.length} item${succeeded.length === 1 ? "" : "s"}, ${items.length - succeeded.length} failed`,
+          `Logged ${succeeded.length} item${succeeded.length === 1 ? "" : "s"}, ${entries.length - succeeded.length} failed — remaining items kept in queue`,
           "error",
         );
       } else {
@@ -290,6 +302,7 @@ export default function AddFood({
       toast(err instanceof Error ? err.message : "Failed to log batch", "error");
     } finally {
       if (loggedCount > 0) onLogged();
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -334,14 +347,17 @@ export default function AddFood({
   useEffect(() => {
     if (query.length < 1) return;
     let live = true;
+    const controller = new AbortController();
     const t = setTimeout(() => {
       api
-        .listProducts(query)
+        .listProducts(query, controller.signal)
         .then(({ products: rows }) => {
           if (live) setLocalSearch({ forQuery: query, products: rows, failed: false });
         })
         .catch(() => {
-          if (live) setLocalSearch({ forQuery: query, products: [], failed: true });
+          if (live && !controller.signal.aborted) {
+            setLocalSearch({ forQuery: query, products: [], failed: true });
+          }
         });
 
       // Open Food Facts is the one outbound call in the app and the slowest
@@ -349,7 +365,7 @@ export default function AddFood({
       // the three local groups from rendering.
       if (query.length < 2) return;
       api
-        .searchFoods(query)
+        .searchFoods(query, controller.signal)
         .then(({ results, unavailable }) => {
           if (live) {
             setOnlineSearch({
@@ -360,12 +376,15 @@ export default function AddFood({
           }
         })
         .catch(() => {
-          if (live) setOnlineSearch({ forQuery: query, results: [], failed: true });
+          if (live && !controller.signal.aborted) {
+            setOnlineSearch({ forQuery: query, results: [], failed: true });
+          }
         });
     }, 300);
     return () => {
       live = false;
       clearTimeout(t);
+      controller.abort();
     };
   }, [query]);
 
@@ -519,7 +538,13 @@ export default function AddFood({
   const onScanned = useCallback(async (code: string) => {
     setScanning(false);
     try {
-      const { source, product } = await api.lookupBarcode(code);
+      const { source, product, savedProduct, fetchFailed } = await api.lookupBarcode(code, {
+        autoSave: true,
+      });
+      if (fetchFailed) {
+        toast("Could not reach Open Food Facts — enter the nutrition label manually", "error");
+        return;
+      }
       if (!product) {
         toast(`Barcode ${code} is not in your catalog or Open Food Facts`, "info");
         return;
@@ -529,8 +554,11 @@ export default function AddFood({
         toast(`Found ${product.name}`);
         return;
       }
-      // Open Food Facts is a stranger's reading of the label, so it is saved
-      // into the catalog where it can be corrected, not logged straight through.
+      if (savedProduct) {
+        pickProduct(savedProduct);
+        toast(`Saved ${savedProduct.name} from Open Food Facts — check the numbers`);
+        return;
+      }
       const { product: saved } = await api.saveProduct(product);
       pickProduct(saved);
       toast(`Saved ${saved.name} from Open Food Facts — check the numbers`);
@@ -617,7 +645,9 @@ export default function AddFood({
       // of a gram, and rounding them is also what makes g→oz→g return 241
       // rather than 240.97.
       const whole = next === "g" || next === "ml";
-      setAmount(String(whole ? Math.round(restated) : Math.round(restated * 100) / 100));
+      const rounded = whole ? Math.round(restated) : Math.round(restated * 100) / 100;
+      const safeRestated = rounded > 0 ? rounded : Math.round(restated * 100) / 100;
+      setAmount(String(safeRestated));
     }
     setUnit(next);
 
@@ -653,11 +683,13 @@ export default function AddFood({
 
   async function log(e: React.FormEvent) {
     e.preventDefault();
+    if (savingRef.current) return;
     if (!mealConfirmed) {
       toast("Choose a meal before logging this day", "info");
       return;
     }
     if (factor === null) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       // A recorded amount is one the entry can be read back against. In the
@@ -686,6 +718,7 @@ export default function AddFood({
     } catch (err) {
       toast(err instanceof Error ? err.message : "Failed to add entry", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -880,7 +913,7 @@ export default function AddFood({
           <Group label="Eaten before">
             {eatenHits.map(({ food, pinned }) => (
               <ResultRow
-                key={(pinned ? "f:" : "r:") + food.name}
+                key={pinned ? `f:${"id" in food ? food.id : food.name}` : `r:${food.name}`}
                 name={`${pinned ? "★ " : ""}${food.name}`}
                 note={
                   "quantity" in food && food.quantity != null && food.quantityUnit
@@ -960,7 +993,7 @@ export default function AddFood({
 
       {/* Batch action queue bar when batch mode is active */}
       {!query && batchMode && (
-        <div className="flex items-center justify-between gap-2 rounded border border-accent/40 bg-panel-2 p-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-accent/40 bg-panel-2 p-2">
           <div className="flex items-baseline gap-1.5 text-2xs">
             <span className="font-semibold uppercase tracking-wider text-accent">Batch queue:</span>
             <span className="num font-semibold text-ink">
@@ -968,7 +1001,7 @@ export default function AddFood({
             </span>
             <span className="num text-ink-faint">({batchCalories} kcal)</span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               disabled={batchSelection.size === 0 || saving || !mealConfirmed}

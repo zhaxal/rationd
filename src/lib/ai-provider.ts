@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import net from "node:net";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -7,7 +8,6 @@ import {
   convertToModelMessages,
   isStepCount,
   jsonSchema,
-  smoothStream,
   streamText,
   tool,
   toUIMessageStream,
@@ -15,6 +15,7 @@ import {
   type LanguageModel,
   type ToolSet,
   type UIMessage,
+  type UIMessageStreamOptions,
 } from "ai";
 import {
   AI_PROVIDERS,
@@ -53,8 +54,11 @@ export interface AiToolCallSummary {
   summary: string;
 }
 
-const REQUEST_TIMEOUT_MS = 45_000;
+const REQUEST_TIMEOUT_MS = 25_000;
+const TOTAL_STREAM_TIMEOUT_MS = 52_000;
+const WEB_SEARCH_TIMEOUT_MS = 15_000;
 const MAX_TOOL_ROUNDS = 8;
+const NATIVE_FETCH = globalThis.fetch;
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
@@ -67,15 +71,91 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
   return false;
 }
 
-function isBlockedHost(rawHost: string, isProd: boolean): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+function expandIpv6Hextets(ip: string): number[] | null {
+  const withoutZone = ip.split("%")[0].toLowerCase();
+  const [headStr, tailStr, ...extra] = withoutZone.split("::");
+  if (extra.length > 0) return null;
+
+  const parseSegment = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octets = tok.split(".").map((n) => Number.parseInt(n, 10));
+        if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) {
+          return null;
+        }
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const head = parseSegment(headStr);
+  const tail = tailStr !== undefined ? parseSegment(tailStr) : [];
+  if (!head || !tail) return null;
+
+  if (tailStr === undefined) {
+    return head.length === 8 ? head : null;
+  }
+  const missing = 8 - (head.length + tail.length);
+  if (missing < 1) return null;
+  return [...head, ...Array<number>(missing).fill(0), ...tail];
+}
+
+function embeddedIpv4FromHextets(h: number[]): string | null {
+  const v4 = (hi: number, lo: number) =>
+    `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+
+  // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+  if (
+    h[0] === 0 &&
+    h[1] === 0 &&
+    h[2] === 0 &&
+    h[3] === 0 &&
+    h[4] === 0 &&
+    (h[5] === 0xffff || h[5] === 0)
+  ) {
+    return v4(h[6], h[7]);
+  }
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] <= 1 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+    return v4(h[6], h[7]);
+  }
+  // 6to4 2002::/16
+  if (h[0] === 0x2002) {
+    return v4(h[1], h[2]);
+  }
+  return null;
+}
+
+export function isBlockedHost(rawHost: string, isProd: boolean): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
   if (!host) return true;
 
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    return isProd;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa")
+  ) {
+    if ((host === "localhost" || host.endsWith(".localhost")) && !isProd) {
+      return false;
+    }
+    return true;
   }
 
   const ipVersion = net.isIP(host);
@@ -86,12 +166,23 @@ function isBlockedHost(rawHost: string, isProd: boolean): boolean {
     return isPrivateIpv4(host);
   }
   if (ipVersion === 6) {
-    if (host === "::1") return isProd;
-    if (host === "::" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
-      return true;
+    const hextets = expandIpv6Hextets(host);
+    if (!hextets) return true;
+    const isAllZero = hextets.every((v) => v === 0);
+    if (isAllZero) return true; // ::
+    const isLoopback = hextets.slice(0, 7).every((v) => v === 0) && hextets[7] === 1;
+    if (isLoopback) return isProd;
+    // Unique local fc00::/7
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    // Multicast ff00::/8
+    if ((hextets[0] & 0xff00) === 0xff00) return true;
+
+    const embedded = embeddedIpv4FromHextets(hextets);
+    if (embedded) {
+      return isPrivateIpv4(embedded);
     }
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
-    if (mapped) return isPrivateIpv4(mapped[1]);
     return false;
   }
 
@@ -125,6 +216,58 @@ export function validateBaseUrl(raw: string): string {
   }
 
   return parsed.toString().replace(/\/+$/, "");
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+  options: { all: true },
+) => Promise<Array<{ address: string; family: number }>>;
+
+const defaultDnsLookup: DnsLookupFn = (hostname, options) => dns.promises.lookup(hostname, options);
+
+export async function assertSafeResolvedHost(
+  urlStr: string,
+  lookupFn: DnsLookupFn = defaultDnsLookup,
+): Promise<void> {
+  const isProd = process.env.NODE_ENV === "production";
+  const parsed = new URL(urlStr);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (isBlockedHost(host, isProd)) {
+    throw new AiConfigError("Base URL points to a disallowed or private host");
+  }
+  if (net.isIP(host) !== 0) return;
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookupFn(host, { all: true });
+  } catch {
+    throw new AiProviderError("Could not resolve provider hostname", 502);
+  }
+  if (!records || records.length === 0) {
+    throw new AiProviderError("Could not resolve provider hostname", 502);
+  }
+  for (const r of records) {
+    if (isBlockedHost(r.address, isProd)) {
+      throw new AiConfigError("Provider hostname resolved to a disallowed or private IP");
+    }
+  }
+}
+
+function createSsrfSafeFetch(): typeof fetch {
+  return async (input, init) => {
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    validateBaseUrl(urlStr);
+    // Avoid failing DNS resolution when offline unit tests monkeypatch globalThis.fetch.
+    if (globalThis.fetch === NATIVE_FETCH) {
+      await assertSafeResolvedHost(urlStr);
+    }
+    return fetch(input, { ...init, redirect: "error" });
+  };
 }
 
 const ALLOWED_SCHEMA_KEYS = new Set([
@@ -232,20 +375,36 @@ export class AiProviderError extends Error {
 }
 
 export function sanitizeErrorText(text: string, apiKey: string): string {
-  const clean = apiKey ? text.split(apiKey).join("[REDACTED]") : text;
-  return clean.slice(0, 300);
+  const withoutSecret = apiKey ? text.split(apiKey).join("[REDACTED]") : text;
+  const withoutHtml = withoutSecret.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  return withoutHtml.slice(0, 180);
 }
 
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   apiKey: string,
+  opts?: { timeoutMs?: number; ssrfSafe?: boolean },
 ): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutMs = opts?.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    if (opts?.ssrfSafe) {
+      validateBaseUrl(url);
+      if (globalThis.fetch === NATIVE_FETCH) {
+        await assertSafeResolvedHost(url);
+      }
+    }
+    return await fetch(url, {
+      ...init,
+      redirect: "error",
+      signal: controller.signal,
+    });
   } catch (err) {
+    if (err instanceof AiConfigError || err instanceof AiProviderError) {
+      throw err;
+    }
     if (err instanceof Error && err.name === "AbortError") {
       throw new AiProviderError("AI provider request timed out", 504);
     }
@@ -307,6 +466,7 @@ async function fallbackOpenFoodFactsSearch(query: string): Promise<string> {
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": "DietTracker/1.0 (self-hosted personal app)" },
+      redirect: "error",
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -335,7 +495,8 @@ async function fallbackOpenFoodFactsSearch(query: string): Promise<string> {
       return `No matches found on OpenFoodFacts for "${query}", and live web search is unavailable for this provider.`;
     }
     return `OpenFoodFacts matches for "${query}" (live web search unavailable):\n${items.join("\n")}`;
-  } catch {
+  } catch (err) {
+    console.warn("[ai-provider] OpenFoodFacts search fallback failed:", err instanceof Error ? err.message : err);
     return "Live web search is unavailable and OpenFoodFacts lookup failed.";
   } finally {
     clearTimeout(timer);
@@ -364,6 +525,7 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
           }),
         },
         config.apiKey,
+        { timeoutMs: WEB_SEARCH_TIMEOUT_MS },
       );
       if (res.ok) {
         const data = (await res.json()) as {
@@ -388,6 +550,8 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
         if (text) {
           return sources.length > 0 ? `${text}\n\nSources:\n${sources.join("\n")}` : text;
         }
+      } else {
+        console.warn(`[ai-provider] Gemini web search HTTP ${res.status}`);
       }
     } else if (config.provider === "openai") {
       const res = await fetchWithTimeout(
@@ -405,6 +569,7 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
           }),
         },
         config.apiKey,
+        { timeoutMs: WEB_SEARCH_TIMEOUT_MS },
       );
       if (res.ok) {
         const data = (await res.json()) as {
@@ -423,6 +588,8 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
             .join("\n")
             .trim();
         if (text) return text;
+      } else {
+        console.warn(`[ai-provider] OpenAI web search HTTP ${res.status}`);
       }
     } else if (config.provider === "anthropic") {
       const res = await fetchWithTimeout(
@@ -442,6 +609,7 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
           }),
         },
         config.apiKey,
+        { timeoutMs: WEB_SEARCH_TIMEOUT_MS },
       );
       if (res.ok) {
         const data = (await res.json()) as {
@@ -453,10 +621,12 @@ export async function executeWebSearch(query: string, config: AiChatConfig): Pro
           .join("\n")
           .trim();
         if (text) return text;
+      } else {
+        console.warn(`[ai-provider] Anthropic web search HTTP ${res.status}`);
       }
     }
-  } catch {
-    // Fall through to OpenFoodFacts fallback
+  } catch (err) {
+    console.warn("[ai-provider] Native web search error, falling back to OpenFoodFacts:", err instanceof Error ? err.message : err);
   }
 
   return fallbackOpenFoodFactsSearch(cleanQuery);
@@ -490,26 +660,35 @@ function localTimeAndDefaultMeal(timezone: string): {
 }
 
 async function buildSystemPrompt(user: McpUser, currentDate?: string): Promise<string> {
-  const activeDate = currentDate || todayInTz(user.timezone);
+  const today = todayInTz(user.timezone);
+  const activeDate = currentDate || today;
   const { localTime, defaultMealType } = localTimeAndDefaultMeal(user.timezone);
+  const summaryUri =
+    activeDate !== today ? `diet://date/${activeDate}/summary` : "diet://today/summary";
   const [summaryRes, goalsRes] = await Promise.all([
-    readResource("diet://today/summary", user).catch(() => null),
+    readResource(summaryUri, user).catch(() => null),
     readResource("diet://user/goals", user).catch(() => null),
   ]);
+
+  const dateHint =
+    activeDate !== today
+      ? `IMPORTANT: The user is currently viewing ${activeDate} (not today ${today}). When logging meals or drafting/logging workouts without another explicit date in the prompt, pass \`consumedAt: "${activeDate}"\` (or \`date: "${activeDate}"\`).`
+      : `If the user asks to log for today, you may omit \`consumedAt\` or pass "${today}".`;
 
   return [
     SERVER_INSTRUCTIONS,
     "",
     "IN-APP ASSISTANT CONTEXT:",
     `- Active date in app: ${activeDate}`,
-    `- Today in user's timezone (${user.timezone}): ${todayInTz(user.timezone)}`,
+    `- Today in user's timezone (${user.timezone}): ${today}`,
     `- Current local time in user's timezone: ${localTime} (default mealType if unspecified: ${defaultMealType})`,
     `- Preferred weight unit: ${user.weightUnit}`,
-    summaryRes ? `- Live today summary JSON: ${summaryRes.text}` : "",
+    `- ${dateHint}`,
+    summaryRes ? `- Live active-date summary JSON (${activeDate}): ${summaryRes.text}` : "",
     goalsRes ? `- Live user goals JSON: ${goalsRes.text}` : "",
     "",
     "HOW TO HANDLE PHOTOS & REQUESTS:",
-    "1. Natural-language whole-food / home-cooked meal logs (e.g., 'log 200g of chicken breast air fried', 'log two boiled eggs'): log immediately with 'log_meal' (or 'log_meal_items' for multiple items) using standard nutrition values (accounting for preparation method such as air-fried, boiled, grilled, or raw vs cooked) without asking unnecessary follow-up questions. Infer 'mealType' from the current local time if unspecified, pass 'quantity' and 'quantityUnit' when weight or volume is given, and briefly state the estimated macros in your confirmation.",
+    "1. Natural-language whole-food / home-cooked meal logs (e.g., 'log 200g of chicken breast air fried', 'log two boiled eggs'): log immediately with 'log_meal' (or 'log_meal_items' for multiple items) using standard nutrition values (accounting for preparation method such as air-fried, boiled, grilled, or raw vs cooked) without asking unnecessary follow-up questions. Infer 'mealType' from the current local time if unspecified, pass 'quantity' and 'unit' (one of g, oz, ml, fl_oz, serving) when weight or volume is given, and briefly state the estimated macros in your confirmation.",
     "2. Nutrition label / macro table photo: read exact values per 100g/100ml or per serving, call 'save_product' first (including brand, barcode, serving size if shown), then call 'log_meal' with the productId if the user ate some.",
     "3. Receipt or restaurant/food-chain item name: call 'web_search' to look up published nutrition facts online before logging the meal with 'log_meal' or 'log_meal_items'.",
     "4. Food photo with a reference item (e.g., fork, hand, coin, bottle): estimate portion weight transparently, state your assumptions briefly, and log via 'log_meal' or 'log_meal_items'.",
@@ -538,23 +717,39 @@ function createLanguageModel(config: AiChatConfig): LanguageModel {
     name: "custom",
     baseURL,
     apiKey: config.apiKey,
+    fetch: createSsrfSafeFetch(),
   });
   return custom.chatModel(config.model);
 }
 
-function buildAiTools(user: McpUser, config: AiChatConfig): ToolSet {
+function buildAiTools(
+  user: McpUser,
+  config: AiChatConfig,
+  callbacks?: {
+    onBeforeToolExecute?: (toolName: string) => Promise<void>;
+    onToolSucceeded?: (toolName: string) => void;
+  },
+): ToolSet {
   const toolSet: ToolSet = {};
   for (const def of ALL_TOOLS) {
+    const schemaObj =
+      config.provider === "gemini"
+        ? sanitizeSchemaForGemini(def.inputSchema)
+        : def.inputSchema;
     toolSet[def.name] = tool({
       description: def.description,
-      inputSchema: jsonSchema<Record<string, unknown>>(def.inputSchema as unknown as JSONSchema7),
+      inputSchema: jsonSchema<Record<string, unknown>>(schemaObj as unknown as JSONSchema7),
       execute: async (input) => {
+        if (callbacks?.onBeforeToolExecute) {
+          await callbacks.onBeforeToolExecute(def.name);
+        }
         const args = input && typeof input === "object" && !Array.isArray(input) ? input : {};
         try {
           const output =
             def.name === "web_search"
               ? await executeWebSearch(typeof args.query === "string" ? args.query : "", config)
               : await callTool(def.name, args, user);
+          callbacks?.onToolSucceeded?.(def.name);
           return output;
         } catch (err) {
           const msg = err instanceof ToolError ? err.message : "Tool execution failed";
@@ -582,15 +777,34 @@ export async function createAiChatStream(params: {
   messages: UIMessage[];
   currentDate?: string;
   abortSignal?: AbortSignal;
+  originalMessages?: UIMessage[];
+  generateMessageId?: () => string;
+  onStepEnd?: UIMessageStreamOptions<UIMessage>["onStepEnd"];
+  onEnd?: UIMessageStreamOptions<UIMessage>["onEnd"];
+  onBeforeToolExecute?: (toolName: string) => Promise<void>;
+  onToolSucceeded?: (toolName: string) => void;
 }) {
-  const { user, config, messages, currentDate, abortSignal } = params;
+  const {
+    user,
+    config,
+    messages,
+    currentDate,
+    abortSignal,
+    originalMessages,
+    generateMessageId,
+    onStepEnd,
+    onEnd,
+    onBeforeToolExecute,
+    onToolSucceeded,
+  } = params;
+
   const [systemPrompt, modelMessages] = await Promise.all([
     buildSystemPrompt(user, currentDate),
     convertToModelMessages(messages),
   ]);
 
   const model = createLanguageModel(config);
-  const tools = buildAiTools(user, config);
+  const tools = buildAiTools(user, config, { onBeforeToolExecute, onToolSucceeded });
 
   const result = streamText({
     model,
@@ -598,14 +812,20 @@ export async function createAiChatStream(params: {
     messages: modelMessages,
     tools,
     stopWhen: isStepCount(MAX_TOOL_ROUNDS),
-    experimental_transform: smoothStream({ delayInMs: 12, chunking: "word" }),
     abortSignal,
-    timeout: { totalMs: REQUEST_TIMEOUT_MS * 3 },
+    timeout: {
+      totalMs: TOTAL_STREAM_TIMEOUT_MS,
+      stepMs: REQUEST_TIMEOUT_MS,
+    },
   });
 
   return toUIMessageStream({
     stream: result.stream,
     tools,
+    originalMessages,
+    generateMessageId,
+    onStepEnd,
+    onEnd,
     onError: (err) => formatStreamError(err, config.apiKey),
   });
 }
@@ -708,6 +928,7 @@ export async function listProviderModels(config: {
       },
     },
     config.apiKey,
+    { ssrfSafe: Boolean(config.baseUrl) },
   );
   if (!res.ok) {
     await parseProviderError(

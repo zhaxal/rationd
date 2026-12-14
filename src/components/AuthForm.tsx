@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/router";
 import Link from "next/link";
 import { api } from "@/lib/api-client";
@@ -12,6 +12,7 @@ export default function AuthForm({ mode }: { mode: "login" | "register" }) {
   const [inviteCode, setInviteCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const submittingRef = useRef(false);
   // Null until the server has answered. The form is shown meanwhile: the
   // server enforces the rule either way, this only decides what to ask for.
   const [registration, setRegistration] = useState<{
@@ -41,6 +42,8 @@ export default function AuthForm({ mode }: { mode: "login" | "register" }) {
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setError(null);
     setLoading(true);
     try {
@@ -59,6 +62,7 @@ export default function AuthForm({ mode }: { mode: "login" | "register" }) {
             : "Account creation failed. Please check your information and try again.",
       );
       setLoading(false);
+      submittingRef.current = false;
     }
   }
 

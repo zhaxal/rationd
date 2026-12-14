@@ -49,6 +49,7 @@ import {
   getWorkoutMacroSummary,
   getWorkoutMuscleProgress,
   loadSerializedWorkout,
+  loadSerializedWorkoutsBatch,
   upsertWorkoutForDay,
   WorkoutValidationError,
 } from "./workout-stats";
@@ -84,7 +85,8 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 export const MCP_CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id",
 };
 
 const OFFSET_LESS_ISO = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)$/;
@@ -601,7 +603,11 @@ interface MealItemParsed {
 
 function parseMealItem(raw: Record<string, unknown>): MealItemParsed {
   const productId = typeof raw.productId === "string" && raw.productId.trim() ? raw.productId.trim() : undefined;
-  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : undefined;
+  const rawName = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : undefined;
+  if (rawName && rawName.length > 200) {
+    throw new ToolError("name must be at most 200 characters");
+  }
+  const name = rawName;
   const caloriesRaw = raw.calories !== undefined ? Math.round(nonNegNum(raw.calories, "calories", 100_000)) : undefined;
 
   if (!productId && (!name || caloriesRaw === undefined)) {
@@ -609,11 +615,12 @@ function parseMealItem(raw: Record<string, unknown>): MealItemParsed {
   }
 
   let unit: QuantityUnit | undefined;
-  if (raw.unit !== undefined && raw.unit !== null) {
-    if (!isQuantityUnit(raw.unit)) {
-      throw new ToolError(`Invalid unit "${String(raw.unit)}". Expected one of: ${QUANTITY_UNITS.join(", ")}`);
+  const unitCandidate = raw.unit ?? raw.quantityUnit;
+  if (unitCandidate !== undefined && unitCandidate !== null) {
+    if (!isQuantityUnit(unitCandidate)) {
+      throw new ToolError(`Invalid unit "${String(unitCandidate)}". Expected one of: ${QUANTITY_UNITS.join(", ")}`);
     }
-    unit = raw.unit;
+    unit = unitCandidate;
   }
 
   return {
@@ -716,6 +723,98 @@ export async function readResource(
   const userId = user.id;
   const tz = user.timezone;
   const displayUnit: WeightUnit = isWeightUnit(user.weightUnit) ? user.weightUnit : "kg";
+
+  const dateMatch = /^diet:\/\/date\/(\d{4}-\d{2}-\d{2})\/summary$/.exec(uri);
+  if (dateMatch) {
+    const targetDate = dateMatch[1];
+    if (!isValidCalendarDate(targetDate)) {
+      throw new ResourceError(`Invalid date in resource URI: ${targetDate}`);
+    }
+    const { start, end } = dayBoundsInTz(targetDate, tz);
+    const [entries, goals] = await Promise.all([
+      db
+        .selectFrom("food_entry")
+        .selectAll()
+        .where("user_id", "=", userId)
+        .where("consumed_at", ">=", start.toISOString())
+        .where("consumed_at", "<", end.toISOString())
+        .execute(),
+      db
+        .selectFrom("user")
+        .select([
+          "daily_calories",
+          "daily_protein",
+          "daily_carbs",
+          "daily_fat",
+          "daily_fiber",
+          "daily_sugar",
+          "daily_sodium",
+        ])
+        .where("id", "=", userId)
+        .executeTakeFirst(),
+    ]);
+
+    const totals = entries.reduce(
+      (acc, e) => ({
+        calories: acc.calories + e.calories,
+        protein: r1(acc.protein + e.protein),
+        carbs: r1(acc.carbs + e.carbs),
+        fat: r1(acc.fat + e.fat),
+        fiber: r1(acc.fiber + e.fiber),
+        sugar: r1(acc.sugar + e.sugar),
+        sodium: Math.round(acc.sodium + e.sodium),
+        count: acc.count + 1,
+      }),
+      { calories: 0, protein: 0, carbs: 0, fat: 0, fiber: 0, sugar: 0, sodium: 0, count: 0 },
+    );
+
+    const rem = (goal: number | null | undefined, cur: number, round = r1) =>
+      goal != null ? round(goal - cur) : null;
+
+    const hasAnyGoal =
+      goals &&
+      (goals.daily_calories != null ||
+        goals.daily_protein != null ||
+        goals.daily_carbs != null ||
+        goals.daily_fat != null ||
+        goals.daily_fiber != null ||
+        goals.daily_sugar != null ||
+        goals.daily_sodium != null);
+
+    return {
+      uri,
+      mimeType: "application/json",
+      text: JSON.stringify(
+        {
+          date: targetDate,
+          timezone: tz,
+          totals,
+          goals: {
+            calories: goals?.daily_calories ?? null,
+            protein: goals?.daily_protein ?? null,
+            carbs: goals?.daily_carbs ?? null,
+            fat: goals?.daily_fat ?? null,
+            fiber: goals?.daily_fiber ?? null,
+            sugar: goals?.daily_sugar ?? null,
+            sodium: goals?.daily_sodium ?? null,
+          },
+          remaining: hasAnyGoal
+            ? {
+                calories: rem(goals?.daily_calories, totals.calories, Math.round),
+                protein: rem(goals?.daily_protein, totals.protein),
+                carbs: rem(goals?.daily_carbs, totals.carbs),
+                fat: rem(goals?.daily_fat, totals.fat),
+                fiber: rem(goals?.daily_fiber, totals.fiber),
+                sugar: rem(goals?.daily_sugar, totals.sugar),
+                sodium: rem(goals?.daily_sodium, totals.sodium, Math.round),
+              }
+            : null,
+        },
+        null,
+        2,
+      ),
+    };
+  }
 
   switch (uri) {
     case "diet://today/summary": {
@@ -1137,7 +1236,19 @@ export async function callTool(
         .where("user_id", "=", userId)
         .executeTakeFirst();
       if (!p) throw new ToolError(`Product ${id} not found`);
-      await db.deleteFrom("product").where("id", "=", p.id).where("user_id", "=", userId).execute();
+      await db.transaction().execute(async (trx) => {
+        await trx
+          .updateTable("food_entry")
+          .set({ product_id: null })
+          .where("user_id", "=", userId)
+          .where("product_id", "=", p.id)
+          .execute();
+        await trx
+          .deleteFrom("product")
+          .where("id", "=", p.id)
+          .where("user_id", "=", userId)
+          .execute();
+      });
       return `Deleted product "${p.name}"`;
     }
 
@@ -1147,7 +1258,7 @@ export async function callTool(
       }
       const mealType = rawArgs.mealType as MealType;
       const item = parseMealItem(rawArgs);
-      const consumedAt = resolveConsumedAt(str(rawArgs.consumedAt), tz);
+      const consumedAt = resolveConsumedAt(str(rawArgs.consumedAt) ?? str(rawArgs.date), tz);
       const { entryData, provenance } = await resolveMealItemEntry(item, userId);
       const now = new Date().toISOString();
 
@@ -1187,7 +1298,7 @@ export async function callTool(
         return parseMealItem(item as Record<string, unknown>);
       });
 
-      const consumedAt = resolveConsumedAt(str(rawArgs.consumedAt), tz);
+      const consumedAt = resolveConsumedAt(str(rawArgs.consumedAt) ?? str(rawArgs.date), tz);
       const resolved = await Promise.all(parsedItems.map((it) => resolveMealItemEntry(it, userId)));
       const now = new Date().toISOString();
 
@@ -1649,17 +1760,23 @@ export async function callTool(
     case "suggest_next_workout": {
       const routine = (str(rawArgs.routine) ?? "Push Day").trim().slice(0, 200) || "Push Day";
 
-      const prevRow = await db
+      const candidateRows = await db
         .selectFrom("workout")
         .select("id")
         .where("user_id", "=", userId)
         .where(likeContains("title", routine))
         .orderBy("date", "desc")
-        .executeTakeFirst();
+        .limit(10)
+        .execute();
 
-      const prev = prevRow ? await loadSerializedWorkout(db, prevRow.id) : null;
+      const candidates = await loadSerializedWorkoutsBatch(
+        db,
+        candidateRows.map((r) => r.id),
+      );
+      const prev =
+        candidates.find((w) => w.exercises.some((ex) => ex.sets.length > 0)) ?? null;
 
-      if (!prev || prev.exercises.length === 0) {
+      if (!prev) {
         const needle = routine.toLowerCase();
         const template = WORKOUT_TEMPLATES.find(
           (t) =>
@@ -1695,17 +1812,25 @@ export async function callTool(
       const routine = nonEmptyStr(rawArgs.routine, "routine", 200);
       const targetDate = optCalendarDate(rawArgs.date) ?? todayInTz(tz);
       const overwrite = rawArgs.overwrite === true;
+      const targetBounds = dayBoundsInTz(targetDate, tz);
 
-      const prevRow = await db
+      const candidateRows = await db
         .selectFrom("workout")
         .select("id")
         .where("user_id", "=", userId)
         .where(likeContains("title", routine))
+        .where("date", "<", targetBounds.start.toISOString())
         .orderBy("date", "desc")
-        .executeTakeFirst();
+        .limit(10)
+        .execute();
 
-      const prev = prevRow ? await loadSerializedWorkout(db, prevRow.id) : null;
-      if (!prev || prev.exercises.length === 0) {
+      const candidates = await loadSerializedWorkoutsBatch(
+        db,
+        candidateRows.map((r) => r.id),
+      );
+      const prev =
+        candidates.find((w) => w.exercises.some((ex) => ex.sets.length > 0)) ?? null;
+      if (!prev) {
         const recentRows = await db
           .selectFrom("workout")
           .select(["title", "date"])
@@ -1792,6 +1917,11 @@ export async function callTool(
 
       if (itemsToImport.length === 0) return "No valid workouts found in input.";
       if (itemsToImport.length > 365) throw new ToolError("Cannot import more than 365 workouts in a single call.");
+      for (const item of itemsToImport) {
+        if (item.rawNote.length > 50_000) {
+          throw new ToolError(`Workout note for ${item.date} exceeds 50,000 characters`);
+        }
+      }
 
       if (dryRun) {
         const previews = itemsToImport.map((item) => {
@@ -1851,8 +1981,9 @@ export async function callTool(
       const rows = await q.execute();
       if (rows.length === 0) return "No workouts found to export.";
 
-      const workouts = (await Promise.all(rows.map((r) => loadSerializedWorkout(db, r.id)))).filter(
-        (w): w is NonNullable<typeof w> => w !== null,
+      const workouts = await loadSerializedWorkoutsBatch(
+        db,
+        rows.map((r) => r.id),
       );
 
       if (format === "markdown") {

@@ -37,9 +37,11 @@ export default function WorkoutImportModal({
     workouts: DryRunWorkout[];
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dryRunSeqRef = useRef(0);
   const markdownId = useId();
 
   function closeAndReset() {
+    dryRunSeqRef.current += 1;
     setMarkdownText("");
     setPreview(null);
     setError(null);
@@ -78,6 +80,7 @@ export default function WorkoutImportModal({
       setError("Please paste markdown or upload a file first");
       return;
     }
+    const seq = ++dryRunSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -85,6 +88,7 @@ export default function WorkoutImportModal({
         markdown: text,
         dryRun: true,
       });
+      if (seq !== dryRunSeqRef.current) return;
 
       if (res.dryRun && res.workouts) {
         setPreview({
@@ -97,9 +101,10 @@ export default function WorkoutImportModal({
         setError("No workouts detected in this markdown");
       }
     } catch (err) {
+      if (seq !== dryRunSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to parse markdown");
     } finally {
-      setLoading(false);
+      if (seq === dryRunSeqRef.current) setLoading(false);
     }
   };
 

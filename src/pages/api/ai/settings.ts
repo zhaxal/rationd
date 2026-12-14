@@ -7,14 +7,22 @@ import {
   isAiProvider,
   validateBaseUrl,
 } from "@/lib/ai-provider";
-import { getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
+
+function isoTimestamp(v: unknown): string | null {
+  if (!v) return null;
+  if (v instanceof Date) return v.toISOString();
+  return String(v);
+}
 
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -22,21 +30,27 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const row = await db
-        .selectFrom("ai_settings")
-        .select(["provider", "model", "base_url", "key_hint", "updated_at"])
-        .where("user_id", "=", user.id)
-        .executeTakeFirst();
+      try {
+        const row = await db
+          .selectFrom("ai_settings")
+          .select(["provider", "model", "base_url", "key_hint", "updated_at"])
+          .where("user_id", "=", user.id)
+          .executeTakeFirst();
 
-      res.status(200).json({
-        configured: Boolean(row),
-        provider: row?.provider ?? "gemini",
-        model: row?.model ?? DEFAULT_MODELS.gemini,
-        baseUrl: row?.base_url ?? null,
-        keyHint: row?.key_hint ?? null,
-        updatedAt: row?.updated_at ?? null,
-      });
-      return;
+        res.status(200).json({
+          configured: Boolean(row),
+          provider: row?.provider ?? "gemini",
+          model: row?.model ?? DEFAULT_MODELS.gemini,
+          baseUrl: row?.base_url ?? null,
+          keyHint: row?.key_hint ?? null,
+          updatedAt: isoTimestamp(row?.updated_at),
+        });
+        return;
+      } catch (err) {
+        console.error("Error in ai/settings GET handler:", err);
+        res.status(500).json({ error: "Internal Server Error" });
+        return;
+      }
     }
 
     case "PUT": {
@@ -77,7 +91,7 @@ export default async function handler(
 
         const existing = await db
           .selectFrom("ai_settings")
-          .select(["user_id", "api_key_enc", "key_hint"])
+          .select(["user_id", "provider", "base_url", "api_key_enc", "key_hint"])
           .where("user_id", "=", user.id)
           .executeTakeFirst();
 
@@ -86,37 +100,46 @@ export default async function handler(
           return;
         }
 
+        const providerChanged = Boolean(existing && existing.provider !== provider);
+        const baseUrlChanged = Boolean(
+          existing &&
+            provider === "openai_compatible" &&
+            (existing.base_url ?? null) !== baseUrl,
+        );
+
+        if (!rawKey && (providerChanged || baseUrlChanged)) {
+          res.status(422).json({
+            error: "Enter a new API key when changing the provider or Base URL",
+          });
+          return;
+        }
+
         const apiKeyEnc = rawKey ? encryptSecret(rawKey) : existing!.api_key_enc;
         const keyHint = rawKey ? makeKeyHint(rawKey) : existing!.key_hint;
         const now = new Date().toISOString();
 
-        if (existing) {
-          await db
-            .updateTable("ai_settings")
-            .set({
+        await db
+          .insertInto("ai_settings")
+          .values({
+            user_id: user.id,
+            provider,
+            model,
+            base_url: baseUrl,
+            api_key_enc: apiKeyEnc,
+            key_hint: keyHint,
+            updated_at: now,
+          })
+          .onConflict((oc) =>
+            oc.column("user_id").doUpdateSet({
               provider,
               model,
               base_url: baseUrl,
               api_key_enc: apiKeyEnc,
               key_hint: keyHint,
               updated_at: now,
-            })
-            .where("user_id", "=", user.id)
-            .execute();
-        } else {
-          await db
-            .insertInto("ai_settings")
-            .values({
-              user_id: user.id,
-              provider,
-              model,
-              base_url: baseUrl,
-              api_key_enc: apiKeyEnc,
-              key_hint: keyHint,
-              updated_at: now,
-            })
-            .execute();
-        }
+            }),
+          )
+          .execute();
 
         res.status(200).json({
           configured: true,
@@ -139,9 +162,15 @@ export default async function handler(
     }
 
     case "DELETE": {
-      await db.deleteFrom("ai_settings").where("user_id", "=", user.id).execute();
-      res.status(200).json({ ok: true });
-      return;
+      try {
+        await db.deleteFrom("ai_settings").where("user_id", "=", user.id).execute();
+        res.status(200).json({ ok: true });
+        return;
+      } catch (err) {
+        console.error("Error in ai/settings DELETE handler:", err);
+        res.status(500).json({ error: "Internal Server Error" });
+        return;
+      }
     }
 
     default:

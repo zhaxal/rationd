@@ -33,6 +33,7 @@ export default function EntryRow({ entry, onUpdate, onDelete, onCopy }: Props) {
   const foodNameId = useId();
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   // Delete sits at the outer right edge of a list that is scrolled with a
   // thumb resting on exactly that edge. Undo catches the mistake afterwards;
   // this catches it before the totals move.
@@ -98,20 +99,22 @@ export default function EntryRow({ entry, onUpdate, onDelete, onCopy }: Props) {
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
+    if (savingRef.current) return;
     if (!customNutrients && hasOriginalAmount && !portion) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const amount = Number(form.quantity);
       const hasAmount = form.quantity.trim() !== "" && Number.isFinite(amount) && amount > 0;
       const { entry: updated } = await api.updateEntry(entry.id, {
         name: form.name.trim(),
-        calories: Number(shownValues.calories),
-        protein: Number(shownValues.protein),
-        carbs: Number(shownValues.carbs),
-        fat: Number(shownValues.fat),
-        fiber: Number(shownValues.fiber),
-        sugar: Number(shownValues.sugar),
-        sodium: Number(shownValues.sodium),
+        calories: Math.round(Number(shownValues.calories) || 0),
+        protein: Number(shownValues.protein) || 0,
+        carbs: Number(shownValues.carbs) || 0,
+        fat: Number(shownValues.fat) || 0,
+        fiber: Number(shownValues.fiber) || 0,
+        sugar: Number(shownValues.sugar) || 0,
+        sodium: Number(shownValues.sodium) || 0,
         mealType: form.mealType as FoodEntry["mealType"],
         quantity: hasAmount ? amount : null,
         quantityUnit: hasAmount ? form.quantityUnit : null,
@@ -122,6 +125,7 @@ export default function EntryRow({ entry, onUpdate, onDelete, onCopy }: Props) {
     } catch (e) {
       toast(e instanceof Error ? e.message : "Update failed", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -130,7 +134,9 @@ export default function EntryRow({ entry, onUpdate, onDelete, onCopy }: Props) {
   // conditionally mounting would remove Dialog from the tree the instant
   // `editing` flips false, before it gets a frame to play its exit.
   const editDialog = (() => {
-    const units = comparableUnits((entry.quantityUnit ?? "g") as QuantityUnit);
+    const units = hasOriginalAmount
+      ? comparableUnits((entry.quantityUnit ?? "g") as QuantityUnit)
+      : (["g", "oz", "ml", "fl_oz", "serving"] as QuantityUnit[]);
     const amountNum = Number(form.quantity);
     const amountInvalid =
       hasOriginalAmount && !customNutrients && (!Number.isFinite(amountNum) || amountNum <= 0);
@@ -295,7 +301,7 @@ export default function EntryRow({ entry, onUpdate, onDelete, onCopy }: Props) {
 
           {/* Action buttons */}
           <div
-            className="sticky bottom-0 -mx-3 -mb-3 flex gap-2 border-t px-3 pb-3 pt-2"
+            className="sticky bottom-0 -mx-4 -mb-4 flex gap-2 border-t px-4 pb-4 pt-2"
             style={{ borderColor: "var(--line)", background: "var(--panel)" }}
           >
             <button

@@ -13,7 +13,7 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -23,6 +23,11 @@ export default async function handler(
   const days = Number.isFinite(daysRaw) ? Math.min(365, Math.max(1, daysRaw)) : 30;
   const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
 
-  const summary = await getWorkoutMacroSummary(user.id, days, displayUnit, user.timezone);
-  res.status(200).json({ summary });
+  try {
+    const summary = await getWorkoutMacroSummary(user.id, days, displayUnit, user.timezone);
+    res.status(200).json({ summary });
+  } catch (error) {
+    console.error("Error in workouts/summary handler:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

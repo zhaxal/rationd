@@ -12,6 +12,7 @@ import PasswordCard from "@/components/PasswordCard";
 import { Header, Panel } from "@/components/Panel";
 import { AlertDialog } from "@/components/Dialog";
 import InstallPwaCard from "@/components/InstallPwaCard";
+import PushAlertsCard from "@/components/PushAlertsCard";
 import { useAnimatedDisclosure } from "@/lib/useAnimatedDisclosure";
 
 interface Props {
@@ -71,6 +72,8 @@ export default function SettingsTab({
 
       <InstallPwaCard />
 
+      <PushAlertsCard />
+
       <GoalsCard
         goals={goals}
         latestWeight={latestWeight}
@@ -109,7 +112,7 @@ export default function SettingsTab({
               Anyone with this URL can read and change your diet data.
             </p>
             <div>
-              Includes <strong className="text-ink-dim">13 tools</strong> (barcode lookup, nutrition OCR, auto-saving) &amp; <strong className="text-ink-dim">5 live resources</strong> (@today/summary, @today/entries, @catalog/products).
+              Includes <strong className="text-ink-dim">23 tools</strong> (barcode lookup, nutrition OCR, workouts, auto-saving) &amp; <strong className="text-ink-dim">5 live resources</strong> (@today/summary, @today/entries, @catalog/products).
             </div>
           </div>
         )}
@@ -267,7 +270,7 @@ export default function SettingsTab({
               <span className="text-ink-faint"><kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">←</kbd> / <kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">→</kbd> Change Day</span>
               <span className="text-ink-faint"><kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">T</kbd> Jump to Today</span>
               <span className="text-ink-faint"><kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">N</kbd> or <kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">/</kbd> Add Food</span>
-              <span className="text-ink-faint"><kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">1</kbd> / <kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">2</kbd> / <kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">3</kbd> Switch Tabs</span>
+              <span className="text-ink-faint"><kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">1</kbd>–<kbd className="num border px-1 py-0.5 rounded bg-panel-2 border-line text-ink">4</kbd> Switch Tabs</span>
             </div>
           </div>
 

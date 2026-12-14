@@ -47,9 +47,8 @@ export function isAiProvider(v: unknown): v is AiProvider {
 export const FOOD_MUTATING_TOOLS = new Set([
   "log_meal",
   "log_meal_items",
-  "log_meals",
-  "update_meal",
-  "delete_meal",
+  "delete_entry",
+  "save_favorite",
   "save_product",
   "delete_product",
   "lookup_barcode",

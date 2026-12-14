@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import {
   DefaultChatTransport,
@@ -21,11 +21,25 @@ import {
 } from "lucide-react";
 import { useStickToBottom } from "use-stick-to-bottom";
 import {
+  clearAiVault,
+  loadAiVault,
+  saveAiVaultActiveRun,
+  saveAiVaultDraft,
+  saveAiVaultMessages,
+  type LocalDraftAttachment,
+  type PersistedAiRun,
+} from "@/lib/ai-media-store";
+import {
   getMutatedFlagsForTools,
   PROVIDER_LABELS,
   type AiMutatedFlags,
 } from "@/lib/ai-models";
-import { api, type AiSettingsResponse } from "@/lib/api-client";
+import { api, type AiSettingsResponse, type NetworkError } from "@/lib/api-client";
+import {
+  blobToBase64,
+  compressImagesSequentially,
+  isLikelyImageFile,
+} from "@/lib/image-compress";
 import ChatMarkdown from "@/components/ChatMarkdown";
 
 const QUICK_PROMPTS = [
@@ -41,9 +55,8 @@ const QUICK_PROMPTS = [
 const TOOL_LABELS_DONE: Record<string, string> = {
   log_meal: "Logged meal",
   log_meal_items: "Logged meal items",
-  log_meals: "Logged meals",
-  update_meal: "Updated meal",
-  delete_meal: "Deleted meal",
+  delete_entry: "Deleted entry",
+  save_favorite: "Saved favorite",
   save_product: "Saved product",
   delete_product: "Deleted product",
   search_products: "Checked catalog",
@@ -52,11 +65,16 @@ const TOOL_LABELS_DONE: Record<string, string> = {
   draft_workout_from_previous: "Drafted workout",
   log_workout: "Logged workout",
   import_workouts: "Imported workouts",
+  export_workouts: "Exported workouts",
   get_summary: "Read summary",
-  get_entries: "Read entries",
+  list_entries: "Listed entries",
+  list_favorites: "Listed favorites",
+  list_weight: "Listed weight logs",
   get_workout: "Read workout",
   get_exercise_history: "Checked exercise history",
   suggest_next_workout: "Suggested workout",
+  get_workout_summary: "Checked workout stats",
+  get_workout_progress: "Checked muscle progress",
   set_goals: "Updated goals",
   log_weight: "Logged weight",
 };
@@ -64,9 +82,8 @@ const TOOL_LABELS_DONE: Record<string, string> = {
 const TOOL_LABELS_ACTIVE: Record<string, string> = {
   log_meal: "Logging meal…",
   log_meal_items: "Logging meal items…",
-  log_meals: "Logging meals…",
-  update_meal: "Updating meal…",
-  delete_meal: "Deleting meal…",
+  delete_entry: "Deleting entry…",
+  save_favorite: "Saving favorite…",
   save_product: "Saving product…",
   delete_product: "Deleting product…",
   search_products: "Checking catalog…",
@@ -75,11 +92,16 @@ const TOOL_LABELS_ACTIVE: Record<string, string> = {
   draft_workout_from_previous: "Drafting workout…",
   log_workout: "Logging workout…",
   import_workouts: "Importing workouts…",
+  export_workouts: "Exporting workouts…",
   get_summary: "Reading summary…",
-  get_entries: "Reading entries…",
+  list_entries: "Listing entries…",
+  list_favorites: "Listing favorites…",
+  list_weight: "Listing weight logs…",
   get_workout: "Reading workout…",
   get_exercise_history: "Checking exercise history…",
   suggest_next_workout: "Suggesting workout…",
+  get_workout_summary: "Checking workout stats…",
+  get_workout_progress: "Checking muscle progress…",
   set_goals: "Updating goals…",
   log_weight: "Logging weight…",
 };
@@ -91,99 +113,15 @@ function formatToolLabel(name: string, active: boolean): string {
   return active ? `${base}…` : base;
 }
 
-export function aiChatStorageKey(userId: string): string {
-  return `rationd.ai.chat.${userId}`;
+function makeClientId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function clearAiChatHistory(userId?: string): void {
-  if (typeof sessionStorage === "undefined") return;
-  try {
-    if (userId) {
-      sessionStorage.removeItem(aiChatStorageKey(userId));
-      return;
-    }
-    const keys: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      if (k && k.startsWith("rationd.ai.chat.")) keys.push(k);
-    }
-    for (const k of keys) sessionStorage.removeItem(k);
-  } catch {
-    // Ignore unavailable storage
-  }
-}
-
-function loadStoredMessages(userId: string): UIMessage[] {
-  if (!userId || typeof sessionStorage === "undefined") return [];
-  try {
-    const raw = sessionStorage.getItem(aiChatStorageKey(userId));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const out: UIMessage[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const m = item as Record<string, unknown>;
-      if (m.role !== "user" && m.role !== "assistant") continue;
-      if (typeof m.id !== "string") continue;
-      if (Array.isArray(m.parts)) {
-        out.push(item as UIMessage);
-      } else if (typeof m.text === "string" && m.text.trim()) {
-        // Gracefully migrate any pre-streaming sessionStorage messages
-        out.push({
-          id: m.id,
-          role: m.role,
-          parts: [{ type: "text", text: m.text }],
-        });
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-async function resizeImageToJpeg(file: File): Promise<FileUIPart> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Could not read image"));
-    reader.readAsDataURL(file);
-  });
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("Could not decode image"));
-    el.src = dataUrl;
-  });
-
-  const maxDim = 1280;
-  let { width, height } = img;
-  if (width > maxDim || height > maxDim) {
-    const scale = maxDim / Math.max(width, height);
-    width = Math.max(1, Math.round(width * scale));
-    height = Math.max(1, Math.round(height * scale));
-  }
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    return {
-      type: "file",
-      mediaType: file.type || "image/jpeg",
-      url: dataUrl,
-    };
-  }
-  ctx.drawImage(img, 0, 0, width, height);
-  const outUrl = canvas.toDataURL("image/jpeg", 0.82);
-  return {
-    type: "file",
-    mediaType: "image/jpeg",
-    url: outUrl,
-  };
+  void clearAiVault(userId);
 }
 
 function summarizeToolOutput(output: unknown): string {
@@ -214,46 +152,150 @@ function formatChatError(err: Error | undefined): string | null {
   return msg;
 }
 
+function buildSlimPayloadMessages(
+  history: UIMessage[],
+  latestUserMessage: UIMessage,
+  latestPayloadParts: UIMessage["parts"],
+): UIMessage[] {
+  const previousTurns = history
+    .slice(-19)
+    .map((m) => ({
+      ...m,
+      // Never resend historical image blobs on subsequent turns (stays tiny under 6 MB cap).
+      parts: m.parts.filter((p) => p.type !== "file"),
+    }))
+    .filter((m) => m.parts.length > 0);
+
+  return [
+    ...previousTurns,
+    {
+      ...latestUserMessage,
+      parts: latestPayloadParts,
+    },
+  ];
+}
+
+type PendingChatPayload = {
+  runId: string;
+  currentDate: string;
+  messages: UIMessage[];
+};
+
+const pendingChatPayloads = new Map<string, PendingChatPayload>();
+
+function createAiChatTransport(instanceKey: string) {
+  return new DefaultChatTransport({
+    api: "/api/ai/chat",
+    prepareSendMessagesRequest: ({ messages: outgoing, body }) => {
+      const queued = pendingChatPayloads.get(instanceKey);
+      if (queued) {
+        pendingChatPayloads.delete(instanceKey);
+        return { body: queued };
+      }
+      const b = (body ?? {}) as Record<string, unknown>;
+      const slim = outgoing.slice(-20).map((m, idx, arr) => {
+        if (idx < arr.length - 1) {
+          return { ...m, parts: m.parts.filter((p) => p.type !== "file") };
+        }
+        return m;
+      });
+      return {
+        body: {
+          ...b,
+          messages: slim,
+        },
+      };
+    },
+  });
+}
+
+function mergeAssistantResponse(prev: UIMessage[], assistantMsg: UIMessage): UIMessage[] {
+  const idx = prev.findIndex((m) => m.id === assistantMsg.id);
+  if (idx >= 0) {
+    const next = [...prev];
+    next[idx] = assistantMsg;
+    return next;
+  }
+  return [...prev, assistantMsg];
+}
+
 export default function AiChatTab({
   userId,
   date,
+  isVisible = true,
   onOpenSettings,
   onMutated,
+  onBusyChange,
+  onBackgroundComplete,
 }: {
   userId: string;
   date: string;
+  isVisible?: boolean;
   onOpenSettings: () => void;
   onMutated: (flags: AiMutatedFlags) => void;
+  onBusyChange?: (busy: boolean) => void;
+  onBackgroundComplete?: (summary: string) => void;
 }) {
+  const instanceKey = useId();
   const [settings, setSettings] = useState<AiSettingsResponse | null>(null);
-  const [loadingSettings, setLoadingSettings] = useState(true);
+  const [loadedSettingsKey, setLoadedSettingsKey] = useState<string | null>(null);
+  const [loadedVaultUserId, setLoadedVaultUserId] = useState<string | null>(null);
+  const settingsKey = userId || "__anon__";
+  const loadingSettings = loadedSettingsKey !== settingsKey;
+  const vaultReady = !userId || loadedVaultUserId === userId;
   const [input, setInput] = useState("");
-  const [pendingImages, setPendingImages] = useState<FileUIPart[]>([]);
+  const [draftAttachments, setDraftAttachments] = useState<LocalDraftAttachment[]>([]);
+  const [compressingCount, setCompressingCount] = useState(0);
+  const [activeRun, setActiveRun] = useState<PersistedAiRun | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const onMutatedRef = useRef(onMutated);
+  const onBusyChangeRef = useRef(onBusyChange);
+  const onBackgroundCompleteRef = useRef(onBackgroundComplete);
+  const isVisibleRef = useRef(isVisible);
+  const activeRunRef = useRef<PersistedAiRun | null>(null);
+  const draftAttachmentsRef = useRef<LocalDraftAttachment[]>([]);
+  const inputRef = useRef(input);
+  const uploadingIdsRef = useRef(new Set<string>());
+  const reconcilingRef = useRef(false);
+  const mountedUserRef = useRef(userId);
 
   useEffect(() => {
     onMutatedRef.current = onMutated;
   }, [onMutated]);
+  useEffect(() => {
+    onBusyChangeRef.current = onBusyChange;
+  }, [onBusyChange]);
+  useEffect(() => {
+    onBackgroundCompleteRef.current = onBackgroundComplete;
+  }, [onBackgroundComplete]);
+  useEffect(() => {
+    isVisibleRef.current = isVisible;
+  }, [isVisible]);
+  useEffect(() => {
+    activeRunRef.current = activeRun;
+  }, [activeRun]);
+  useEffect(() => {
+    draftAttachmentsRef.current = draftAttachments;
+  }, [draftAttachments]);
+  useEffect(() => {
+    inputRef.current = input;
+  }, [input]);
+  useEffect(() => {
+    mountedUserRef.current = userId;
+  }, [userId]);
 
-  const initialMessages = useMemo(() => loadStoredMessages(userId), [userId]);
-
-  const transport = useMemo(
-    () =>
-      new DefaultChatTransport({
-        api: "/api/ai/chat",
-        prepareSendMessagesRequest: ({ messages: outgoing, body }) => ({
-          body: {
-            ...body,
-            messages: outgoing.slice(-20),
-          },
-        }),
-      }),
-    [],
+  useEffect(
+    () => () => {
+      pendingChatPayloads.delete(instanceKey);
+    },
+    [instanceKey],
   );
+
+  const transport = useMemo(() => createAiChatTransport(instanceKey), [instanceKey]);
 
   const {
     messages,
@@ -266,9 +308,16 @@ export default function AiChatTab({
     clearError,
   } = useChat({
     id: userId ? `rationd-chat-${userId}` : "rationd-chat",
-    messages: initialMessages,
     transport,
     onFinish: ({ message }) => {
+      const currentRun = activeRunRef.current;
+      activeRunRef.current = null;
+      setActiveRun(null);
+      setReconnecting(false);
+      if (mountedUserRef.current) {
+        void saveAiVaultActiveRun(mountedUserRef.current, null);
+      }
+
       const succeededTools: string[] = [];
       for (const part of message.parts) {
         if (isToolUIPart(part) && part.state === "output-available") {
@@ -281,18 +330,227 @@ export default function AiChatTab({
           onMutatedRef.current(flags);
         }
       }
+      if (!isVisibleRef.current && currentRun) {
+        onBackgroundCompleteRef.current?.("AI finished processing your request");
+      }
+    },
+    onError: () => {
+      // Do not discard activeRunRef — PWA suspension or network blip drops the SSE connection
+      // while the detached server continues running! Trigger reconciliation automatically.
+      const currentRun = activeRunRef.current;
+      if (currentRun) {
+        setTimeout(() => {
+          void reconcileActiveRunRef.current();
+        }, 600);
+      }
     },
   });
 
-  const isBusy = status === "submitted" || status === "streaming";
+  const isStreamBusy = status === "submitted" || status === "streaming";
+  const isBusy = isStreamBusy || Boolean(activeRun) || reconnecting;
+
+  useEffect(() => {
+    onBusyChangeRef.current?.(isBusy);
+  }, [isBusy]);
 
   const { scrollRef, contentRef, isAtBottom, scrollToBottom } = useStickToBottom({
     initial: "instant",
     resize: "smooth",
   });
 
+  // ── Speculative Background Attachment Staging ─────────────────────────
+  const stageSingleAttachment = useCallback(
+    async (localId: string, override?: LocalDraftAttachment) => {
+      const target =
+        override ?? draftAttachmentsRef.current.find((a) => a.localId === localId);
+      if (!target) return null;
+      if (target.status === "staged" && target.serverId) return target.serverId;
+      if (uploadingIdsRef.current.has(localId)) return null;
+
+      uploadingIdsRef.current.add(localId);
+      setDraftAttachments((prev) =>
+        prev.map((a) =>
+          a.localId === localId ? { ...a, status: "uploading", error: undefined } : a,
+        ),
+      );
+
+      try {
+        const base64 = await blobToBase64(target.blob);
+        const staged = await api.stageAiAttachment({
+          mediaType: target.mediaType,
+          dataBase64: base64,
+          filename: target.filename,
+        });
+        setDraftAttachments((prev) => {
+          const next = prev.map((a) =>
+            a.localId === localId
+              ? { ...a, status: "staged" as const, serverId: staged.id, error: undefined }
+              : a,
+          );
+          if (mountedUserRef.current) {
+            void saveAiVaultDraft(mountedUserRef.current, inputRef.current, next);
+          }
+          return next;
+        });
+        return staged.id;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Upload failed";
+        setDraftAttachments((prev) => {
+          const next = prev.map((a) =>
+            a.localId === localId ? { ...a, status: "error" as const, error: msg } : a,
+          );
+          if (mountedUserRef.current) {
+            void saveAiVaultDraft(mountedUserRef.current, inputRef.current, next);
+          }
+          return next;
+        });
+        return null;
+      } finally {
+        uploadingIdsRef.current.delete(localId);
+      }
+    },
+    [],
+  );
+
+  const retryPendingUploads = useCallback(async () => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const pending = draftAttachmentsRef.current.filter(
+      (a) => a.status !== "staged" || !a.serverId,
+    );
+    for (const att of pending) {
+      await stageSingleAttachment(att.localId, att);
+    }
+  }, [stageSingleAttachment]);
+
+  // ── Dispatch Run Helper ────────────────────────────────────────────────
+  const dispatchRun = useCallback(
+    async (run: PersistedAiRun) => {
+      activeRunRef.current = run;
+      setActiveRun(run);
+      if (mountedUserRef.current) {
+        await saveAiVaultActiveRun(mountedUserRef.current, run);
+      }
+
+      const lastUserMsg = [...run.payloadMessages].reverse().find((m) => m.role === "user");
+      if (!lastUserMsg) return;
+
+      clearError();
+      setLocalError(null);
+      pendingChatPayloads.set(instanceKey, {
+        runId: run.runId,
+        currentDate: run.currentDate,
+        messages: run.payloadMessages,
+      });
+      await sendMessage(
+        {
+          id: lastUserMsg.id,
+          role: "user",
+          parts: lastUserMsg.parts,
+        },
+        {
+          body: {
+            runId: run.runId,
+            currentDate: run.currentDate,
+            messages: run.payloadMessages,
+          },
+        },
+      );
+    },
+    [clearError, instanceKey, sendMessage],
+  );
+
+  // ── Reconcile Detached / Backgrounded Runs ────────────────────────────
+  const reconcileActiveRun = useCallback(async () => {
+    if (reconcilingRef.current) return;
+    const current = activeRunRef.current;
+    if (!current) {
+      void retryPendingUploads();
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return;
+    }
+
+    reconcilingRef.current = true;
+    try {
+      await retryPendingUploads();
+
+      if (current.status === "queued") {
+        // Dispatched while offline — re-send now that we are back online.
+        const updatedRun: PersistedAiRun = { ...current, status: "sending" };
+        await dispatchRun(updatedRun);
+        return;
+      }
+
+      setReconnecting(true);
+      const { run } = await api.getAiRun(current.runId);
+
+      if (run.responseMessage) {
+        const msg = run.responseMessage as unknown as UIMessage;
+        setMessages((prev) => mergeAssistantResponse(prev, msg));
+      }
+
+      if (run.status === "completed") {
+        activeRunRef.current = null;
+        setActiveRun(null);
+        setReconnecting(false);
+        clearError();
+        if (mountedUserRef.current) {
+          await saveAiVaultActiveRun(mountedUserRef.current, null);
+        }
+        if (run.mutated.food || run.mutated.workout || run.mutated.goals || run.mutated.weight) {
+          onMutatedRef.current(run.mutated);
+        }
+        if (!isVisibleRef.current) {
+          onBackgroundCompleteRef.current?.("AI finished processing your request");
+        }
+        return;
+      }
+
+      if (run.status === "error" || run.status === "aborted") {
+        activeRunRef.current = null;
+        setActiveRun(null);
+        setReconnecting(false);
+        if (mountedUserRef.current) {
+          await saveAiVaultActiveRun(mountedUserRef.current, null);
+        }
+        if (run.mutated.food || run.mutated.workout || run.mutated.goals || run.mutated.weight) {
+          onMutatedRef.current(run.mutated);
+        }
+        if (run.status === "error") {
+          setLocalError(run.error || "AI request failed");
+        }
+        return;
+      }
+
+      // Still running on server — stay in reconnecting state until next poll tick.
+      activeRunRef.current = { ...current, status: "running" };
+      setActiveRun({ ...current, status: "running" });
+    } catch (err) {
+      const netErr = err as NetworkError | undefined;
+      if (netErr?.status === 404 && Date.now() - current.startedAt < 90_000) {
+        // Client lost connection before the POST reached the server: safely re-dispatch same runId!
+        setReconnecting(false);
+        try {
+          await dispatchRun({ ...current, status: "sending" });
+        } catch {
+          // Leave activeRun persisted for next wake
+        }
+      }
+    } finally {
+      reconcilingRef.current = false;
+    }
+  }, [clearError, dispatchRun, retryPendingUploads, setMessages]);
+
+  const reconcileActiveRunRef = useRef(reconcileActiveRun);
+  useEffect(() => {
+    reconcileActiveRunRef.current = reconcileActiveRun;
+  }, [reconcileActiveRun]);
+
+  // Load AI settings + hydrate IndexedDB vault on mount / userId change
   useEffect(() => {
     let cancelled = false;
+
     api
       .getAiSettings()
       .then((res) => {
@@ -300,83 +558,341 @@ export default function AiChatTab({
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) setLoadingSettings(false);
+        if (!cancelled) setLoadedSettingsKey(settingsKey);
       });
+
+    if (userId) {
+      loadAiVault(userId)
+        .then(async (vault) => {
+          if (cancelled) return;
+          if (vault.messages.length > 0) {
+            setMessages(vault.messages);
+          }
+          if (vault.draftText) {
+            setInput(vault.draftText);
+          }
+          if (vault.draftAttachments.length > 0) {
+            setDraftAttachments(vault.draftAttachments);
+            for (const att of vault.draftAttachments) {
+              if (att.status !== "staged" || !att.serverId) {
+                void stageSingleAttachment(att.localId, att);
+              }
+            }
+          }
+          if (vault.activeRun) {
+            activeRunRef.current = vault.activeRun;
+            setActiveRun(vault.activeRun);
+            void reconcileActiveRunRef.current();
+          } else {
+            // Check server for any running run initiated on another tab/reload
+            try {
+              const { runs } = await api.listAiRuns();
+              if (!cancelled) {
+                const running = runs.find((r) => r.status === "running");
+                if (running) {
+                  const recovered: PersistedAiRun = {
+                    runId: running.id,
+                    userMessageId: "",
+                    currentDate: running.currentDate ?? date,
+                    status: "running",
+                    startedAt: Date.parse(running.createdAt) || Date.now(),
+                    payloadMessages: [],
+                  };
+                  activeRunRef.current = recovered;
+                  setActiveRun(recovered);
+                  void reconcileActiveRunRef.current();
+                }
+              }
+            } catch {
+              // Ignore
+            }
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadedVaultUserId(userId);
+        });
+    }
+
     return () => {
       cancelled = true;
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
 
+  // Persist messages to IndexedDB whenever they settle
   useEffect(() => {
-    if (!userId || typeof sessionStorage === "undefined") return;
-    if (isBusy) return;
-    try {
-      // Omit large base64 images from sessionStorage to avoid quota overflow.
-      const compact: UIMessage[] = messages.slice(-20).map((m) => ({
-        ...m,
-        parts: m.parts.filter((p) => p.type !== "file"),
-      }));
-      sessionStorage.setItem(aiChatStorageKey(userId), JSON.stringify(compact));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [messages, userId, isBusy]);
+    if (!userId || !vaultReady) return;
+    void saveAiVaultMessages(userId, messages);
+  }, [messages, userId, vaultReady]);
+
+  // Persist draft text & attachments
+  useEffect(() => {
+    if (!userId || !vaultReady) return;
+    const t = setTimeout(() => {
+      void saveAiVaultDraft(userId, input, draftAttachments);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [draftAttachments, input, userId, vaultReady]);
+
+  // Poll while an active detached run is reconnecting
+  useEffect(() => {
+    if (!activeRun || isStreamBusy) return;
+    const interval = setInterval(() => {
+      void reconcileActiveRunRef.current();
+    }, 1600);
+    return () => clearInterval(interval);
+  }, [activeRun, isStreamBusy]);
+
+  // Wake reconciliation: visibilitychange, pageshow, focus, online
+  useEffect(() => {
+    let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleWakeReconcile = () => {
+      if (wakeTimer) clearTimeout(wakeTimer);
+      wakeTimer = setTimeout(() => {
+        void reconcileActiveRunRef.current();
+      }, 250);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        scheduleWakeReconcile();
+      } else if (userId && vaultReady) {
+        void saveAiVaultDraft(userId, inputRef.current, draftAttachmentsRef.current);
+      }
+    };
+    const onPageShow = () => scheduleWakeReconcile();
+    const onFocus = () => scheduleWakeReconcile();
+    const onOnline = () => scheduleWakeReconcile();
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    return () => {
+      if (wakeTimer) clearTimeout(wakeTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [userId, vaultReady]);
 
   const handleFiles = useCallback(
     async (files: FileList | File[] | null) => {
       if (!files || files.length === 0) return;
       setLocalError(null);
-      const list = Array.from(files).filter((f) => f.type.startsWith("image/"));
-      if (list.length === 0) return;
-      const remaining = Math.max(0, 4 - pendingImages.length);
-      const selected = list.slice(0, remaining);
+
+      const candidates = Array.from(files);
+      const imageFiles: File[] = [];
+      for (const f of candidates) {
+        if (await isLikelyImageFile(f)) {
+          imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length === 0) {
+        setLocalError("Please choose photo files (JPEG, PNG, WebP)");
+        return;
+      }
+
+      const remaining = Math.max(0, 4 - draftAttachmentsRef.current.length);
+      const selected = imageFiles.slice(0, remaining);
       if (selected.length === 0) {
         setLocalError("Maximum 4 photos per message");
         return;
       }
+
+      setCompressingCount((n) => n + selected.length);
       try {
-        const processed = await Promise.all(selected.map((f) => resizeImageToJpeg(f)));
-        setPendingImages((prev) => [...prev, ...processed].slice(0, 4));
+        const compressed = await compressImagesSequentially(selected);
+        const created: LocalDraftAttachment[] = compressed.map((item) => ({
+          localId: makeClientId(),
+          filename: item.filename,
+          mediaType: item.mediaType,
+          byteSize: item.byteSize,
+          blob: item.blob,
+          previewUrl: item.previewDataUrl,
+          status: "uploading",
+        }));
+
+        const updatedList = [...draftAttachmentsRef.current, ...created].slice(0, 4);
+        setDraftAttachments(updatedList);
+        if (mountedUserRef.current) {
+          await saveAiVaultDraft(mountedUserRef.current, inputRef.current, updatedList);
+        }
+
+        // Speculative background upload so sending is instant (<50 KB payload)
+        for (const att of created) {
+          void stageSingleAttachment(att.localId, att);
+        }
       } catch (err) {
         setLocalError(err instanceof Error ? err.message : "Could not process image");
+      } finally {
+        setCompressingCount((n) => Math.max(0, n - selected.length));
       }
     },
-    [pendingImages.length],
+    [stageSingleAttachment],
   );
 
-  const submitMessage = useCallback(() => {
-    if (isBusy) return;
-    const trimmed = input.trim();
-    if (!trimmed && pendingImages.length === 0) return;
+  const removeDraftAttachment = useCallback((localId: string) => {
+    const existing = draftAttachmentsRef.current.find((a) => a.localId === localId);
+    const next = draftAttachmentsRef.current.filter((a) => a.localId !== localId);
+    setDraftAttachments(next);
+    if (mountedUserRef.current) {
+      void saveAiVaultDraft(mountedUserRef.current, inputRef.current, next);
+    }
+    if (existing?.serverId) {
+      void api.deleteAiAttachment(existing.serverId).catch(() => undefined);
+    }
+  }, []);
+
+  const submitMessage = useCallback(async () => {
+    if (isBusy || compressingCount > 0) return;
+    const trimmed = inputRef.current.trim();
+    const currentAttachments = draftAttachmentsRef.current;
+    if (!trimmed && currentAttachments.length === 0) return;
 
     setLocalError(null);
     clearError();
 
-    const parts: UIMessage["parts"] = [];
-    if (trimmed) {
-      parts.push({ type: "text", text: trimmed });
+    // Ensure every attachment has a staged server ID before building payload
+    const stagedIds: string[] = [];
+    for (const att of currentAttachments) {
+      if (att.status === "staged" && att.serverId) {
+        stagedIds.push(att.serverId);
+      } else {
+        const uploadedId = await stageSingleAttachment(att.localId, att);
+        if (uploadedId) {
+          stagedIds.push(uploadedId);
+        }
+      }
     }
-    for (const img of pendingImages) {
-      parts.push(img);
+
+    const stillMissing = stagedIds.length < currentAttachments.length;
+
+    const runId = makeClientId();
+    const userMsgId = makeClientId();
+
+    const displayParts: UIMessage["parts"] = [];
+    const payloadParts: UIMessage["parts"] = [];
+
+    if (trimmed) {
+      displayParts.push({ type: "text", text: trimmed });
+      payloadParts.push({ type: "text", text: trimmed });
+    }
+    currentAttachments.forEach((att, idx) => {
+      displayParts.push({
+        type: "file",
+        mediaType: att.mediaType,
+        url: att.previewUrl,
+        filename: att.filename,
+      });
+      const sid = att.serverId ?? stagedIds[idx];
+      if (sid) {
+        payloadParts.push({
+          type: "file",
+          mediaType: att.mediaType,
+          url: `attachment://${sid}`,
+          filename: att.filename,
+        });
+      }
+    });
+
+    if (stillMissing && typeof navigator !== "undefined" && navigator.onLine === false) {
+      setLocalError("Offline — photo and message saved in draft. Will send when back online.");
+      return;
+    }
+    if (stillMissing) {
+      setLocalError("One or more photos failed to stage. Tap Retry on the photo or try again.");
+      return;
+    }
+
+    const userDisplayMessage: UIMessage = {
+      id: userMsgId,
+      role: "user",
+      parts: displayParts,
+    };
+    const payloadMessages = buildSlimPayloadMessages(messages, userDisplayMessage, payloadParts);
+
+    const runRecord: PersistedAiRun = {
+      runId,
+      userMessageId: userMsgId,
+      currentDate: date,
+      status: typeof navigator !== "undefined" && navigator.onLine === false ? "queued" : "sending",
+      startedAt: Date.now(),
+      payloadMessages,
+    };
+
+    // Persist activeRun + clear draft atomically in IndexedDB before clearing composer UI
+    activeRunRef.current = runRecord;
+    setActiveRun(runRecord);
+    if (mountedUserRef.current) {
+      await saveAiVaultActiveRun(mountedUserRef.current, runRecord);
+      await saveAiVaultDraft(mountedUserRef.current, "", []);
     }
 
     setInput("");
-    setPendingImages([]);
+    setDraftAttachments([]);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
+
+    if (runRecord.status === "queued") {
+      setMessages((prev) => [...prev, userDisplayMessage]);
+      setLocalError("Offline — request queued and will send automatically when reconnected.");
+      return;
+    }
+
+    pendingChatPayloads.set(instanceKey, {
+      runId,
+      currentDate: date,
+      messages: payloadMessages,
+    });
 
     void sendMessage(
       {
+        id: userMsgId,
         role: "user",
-        parts,
+        parts: displayParts,
       },
-      { body: { currentDate: date } },
+      {
+        body: {
+          runId,
+          currentDate: date,
+          messages: payloadMessages,
+        },
+      },
     );
     void scrollToBottom();
-  }, [clearError, date, input, isBusy, pendingImages, scrollToBottom, sendMessage]);
+  }, [
+    clearError,
+    compressingCount,
+    date,
+    instanceKey,
+    isBusy,
+    messages,
+    scrollToBottom,
+    sendMessage,
+    setMessages,
+    stageSingleAttachment,
+  ]);
+
+  function handleStop() {
+    const runId = activeRunRef.current?.runId;
+    void stop();
+    if (runId) {
+      void api.cancelAiRun(runId).catch(() => undefined);
+    }
+    activeRunRef.current = null;
+    setActiveRun(null);
+    setReconnecting(false);
+    if (userId) {
+      void saveAiVaultActiveRun(userId, null);
+    }
+  }
 
   function clearChat() {
-    if (isBusy) void stop();
+    if (isBusy) handleStop();
     setMessages([]);
+    setDraftAttachments([]);
+    setInput("");
     setLocalError(null);
     clearError();
     if (userId) clearAiChatHistory(userId);
@@ -389,7 +905,7 @@ export default function AiChatTab({
     }, 0);
   }
 
-  const displayError = localError || formatChatError(chatError);
+  const displayError = localError || (reconnecting ? null : formatChatError(chatError));
 
   const providerLabel = settings?.configured
     ? `${PROVIDER_LABELS[settings.provider]} · ${settings.model}`
@@ -402,7 +918,7 @@ export default function AiChatTab({
       (p) => (p.type === "text" && p.text.trim().length > 0) || isToolUIPart(p),
     );
   const showThinkingIndicator =
-    status === "submitted" || (status === "streaming" && !lastAssistantHasVisibleContent);
+    (isBusy && !lastAssistantHasVisibleContent) || reconnecting;
 
   return (
     <>
@@ -472,7 +988,7 @@ export default function AiChatTab({
                 <h2 className="text-base font-medium text-ink">What did you eat or train?</h2>
               </div>
               <p className="text-sm leading-relaxed text-ink-dim">
-                Log meals by text, snap labels or receipts, or draft today&apos;s workout.
+                Log meals by text, snap labels or receipts, or draft today&apos;s workout. Photos and requests stay resilient even if you leave the app.
               </p>
               <div className="mt-5 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2">
                 {QUICK_PROMPTS.map((qp) => (
@@ -501,7 +1017,9 @@ export default function AiChatTab({
                     if (m.role === "user") {
                       const fileParts = m.parts.filter(
                         (p): p is FileUIPart =>
-                          p.type === "file" && Boolean(p.mediaType?.startsWith("image/")),
+                          p.type === "file" &&
+                          Boolean(p.url) &&
+                          Boolean(p.mediaType?.startsWith("image/")),
                       );
                       const textParts = m.parts.filter(
                         (p): p is { type: "text"; text: string } => p.type === "text",
@@ -527,7 +1045,7 @@ export default function AiChatTab({
                               ))}
                             </div>
                           )}
-                          {userText && <div className="whitespace-pre-wrap">{userText}</div>}
+                          {userText && <div className="whitespace-pre-wrap break-words">{userText}</div>}
                         </div>
                       );
                     }
@@ -587,7 +1105,7 @@ export default function AiChatTab({
                           <div className="flex items-center gap-2 pt-0.5">
                             <button
                               type="button"
-                              onClick={() => void regenerate({ body: { currentDate: date } })}
+                              onClick={() => void regenerate({ body: { runId: makeClientId(), currentDate: date } })}
                               className="inline-flex items-center gap-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                               title="Regenerate response"
                             >
@@ -603,7 +1121,7 @@ export default function AiChatTab({
                   {showThinkingIndicator && (
                     <div className="flex items-center gap-2 py-1 text-xs text-ink-faint">
                       <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                      <span>Thinking…</span>
+                      <span>{reconnecting ? "Syncing background response…" : "Thinking…"}</span>
                     </div>
                   )}
                 </div>
@@ -614,7 +1132,7 @@ export default function AiChatTab({
                   type="button"
                   onClick={() => void scrollToBottom()}
                   aria-label="Scroll to latest message"
-                  className="absolute bottom-2 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-panel text-ink-dim shadow-sm transition-colors hover:border-accent hover:text-ink"
+                  className="cell-btn absolute bottom-2 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full border border-line bg-panel text-ink-dim shadow-sm transition-colors hover:border-accent hover:text-ink"
                 >
                   <ArrowDown size={14} />
                 </button>
@@ -632,16 +1150,13 @@ export default function AiChatTab({
               }}
             >
               <span className="min-w-0 break-words">{displayError}</span>
-              {chatError && !isBusy && messages.length > 0 && (
+              {!isBusy && activeRun && (
                 <button
                   type="button"
-                  onClick={() => {
-                    clearError();
-                    void regenerate({ body: { currentDate: date } });
-                  }}
-                  className="shrink-0 underline underline-offset-2"
+                  onClick={() => void reconcileActiveRun()}
+                  className="cell-btn shrink-0 underline underline-offset-2"
                 >
-                  Retry
+                  Sync
                 </button>
               )}
             </div>
@@ -649,29 +1164,60 @@ export default function AiChatTab({
 
           <div className="shrink-0 bg-bg pt-2">
             <div className="rounded-lg border border-line bg-panel p-1.5 transition-colors focus-within:border-accent">
-              {pendingImages.length > 0 && (
-                <div className="flex flex-wrap gap-2 px-1.5 pb-2 pt-1">
-                  {pendingImages.map((img, idx) => (
-                    <div key={idx} className="relative">
+              {(draftAttachments.length > 0 || compressingCount > 0) && (
+                <div className="flex flex-wrap items-center gap-2 px-1.5 pb-2 pt-1">
+                  {draftAttachments.map((att) => (
+                    <div key={att.localId} className="relative">
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
-                        src={img.url}
-                        alt={`Pending ${idx + 1}`}
+                        src={att.previewUrl}
+                        alt={att.filename}
                         className="h-14 w-14 rounded object-cover"
-                        style={{ border: "1px solid var(--line)" }}
+                        style={{
+                          border:
+                            att.status === "error"
+                              ? "1px solid var(--over)"
+                              : "1px solid var(--line)",
+                          opacity: att.status === "uploading" ? 0.72 : 1,
+                        }}
                       />
+                      {att.status === "uploading" && (
+                        <span
+                          className="num absolute inset-x-0 bottom-0 truncate rounded-b px-1 py-0.5 text-center text-[9px] font-medium text-ink"
+                          style={{ background: "color-mix(in srgb, var(--panel) 85%, transparent)" }}
+                        >
+                          Staging…
+                        </span>
+                      )}
+                      {att.status === "error" && (
+                        <button
+                          type="button"
+                          onClick={() => void stageSingleAttachment(att.localId, att)}
+                          className="cell-btn num absolute inset-x-0 bottom-0 truncate rounded-b px-1 py-0.5 text-center text-[9px] font-medium"
+                          style={{
+                            background: "color-mix(in srgb, var(--panel) 92%, transparent)",
+                            color: "var(--over)",
+                          }}
+                          title={att.error || "Tap to retry upload"}
+                        >
+                          Retry
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() =>
-                          setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-                        }
+                        onClick={() => removeDraftAttachment(att.localId)}
                         aria-label="Remove image"
-                        className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-panel"
+                        className="cell-btn absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-panel"
                       >
                         <X size={10} />
                       </button>
                     </div>
                   ))}
+                  {compressingCount > 0 && (
+                    <span className="num text-2xs text-ink-faint">
+                      Preparing {compressingCount} photo{compressingCount === 1 ? "" : "s"}…
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -690,7 +1236,7 @@ export default function AiChatTab({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isBusy || pendingImages.length >= 4}
+                  disabled={isBusy || draftAttachments.length >= 4}
                   aria-label="Attach photo"
                   title="Attach photo (label, receipt, or meal)"
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-panel-2 hover:text-ink disabled:opacity-40"
@@ -709,7 +1255,7 @@ export default function AiChatTab({
                   }}
                   onPaste={(e) => {
                     const imageFiles = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                      f.type.startsWith("image/"),
+                      f.type.startsWith("image/") || !f.type,
                     );
                     if (imageFiles.length > 0) {
                       e.preventDefault();
@@ -719,7 +1265,7 @@ export default function AiChatTab({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      submitMessage();
+                      void submitMessage();
                     }
                   }}
                   placeholder='e.g. "Log 200g air-fried chicken breast" or attach a photo…'
@@ -729,7 +1275,7 @@ export default function AiChatTab({
                 {isBusy ? (
                   <button
                     type="button"
-                    onClick={() => void stop()}
+                    onClick={handleStop}
                     aria-label="Stop generating"
                     title="Stop generating"
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-ink text-panel transition-opacity hover:opacity-85"
@@ -739,8 +1285,11 @@ export default function AiChatTab({
                 ) : (
                   <button
                     type="button"
-                    onClick={submitMessage}
-                    disabled={!input.trim() && pendingImages.length === 0}
+                    onClick={() => void submitMessage()}
+                    disabled={
+                      compressingCount > 0 ||
+                      (!input.trim() && draftAttachments.length === 0)
+                    }
                     aria-label="Send message"
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-ink text-panel transition-opacity disabled:opacity-35"
                   >

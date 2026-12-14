@@ -28,13 +28,14 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
-  const tz = user.timezone;
+  try {
+    const tz = user.timezone;
   const today = todayInTz(tz);
   const fromParam = typeof req.query.from === "string" ? req.query.from : null;
   const toParam = typeof req.query.to === "string" ? req.query.to : null;
@@ -187,5 +188,9 @@ export default async function handler(
     .map(([date, value]) => ({ date, value }))
     .sort((a, b) => a.date.localeCompare(b.date));
 
-  res.status(200).json({ days: dates.length, from, to, nutrition, weight, meals });
+    res.status(200).json({ days: dates.length, from, to, nutrition, weight, meals });
+  } catch (error) {
+    console.error("Error in trends handler:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

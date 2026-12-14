@@ -2,37 +2,23 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Timer, X, Plus } from "lucide-react";
+import { api } from "@/lib/api-client";
+import { isPushAlertsEnabledHint } from "@/lib/push-client";
 
 interface RestTimerProps {
   onTimerEnd?: () => void;
 }
 
-const STORAGE_KEY = "diet_rest_timer_state";
+const STORAGE_PREFIX = "rationd.rest-timer.";
+let activeUserId = "";
 
-/* ── The chime runs on the audio clock, not on a page timer ────────────────
-   A rest timer is used with the phone face-down, the screen off, or the user
-   in another app — which is exactly when the page's own timers stop being
-   trustworthy. A hidden tab has `setInterval`/`setTimeout` clamped to about
-   one tick a minute, and a frozen one gets none at all, so a chime fired from
-   a tick arrived up to a minute late or never.
+function storageKey(): string {
+  return `${STORAGE_PREFIX}${activeUserId || "default"}`;
+}
 
-   The Web Audio clock runs on the audio thread and is not throttled, so the
-   note is queued the moment the timer starts, for the exact instant it must
-   sound. One context per page, opened inside the tap that starts a timer:
-   autoplay policy unlocks a context only on a user gesture, and one opened
-   later — on a hidden page, or from a restored timer — stays suspended and
-   silent.
-
-   The audio clock is not the wall clock, though: when the platform suspends
-   the context (iOS does on screen lock), `currentTime` stops, and a note
-   queued against it slips by however long the phone was locked. So the queue
-   is re-anchored whenever the page comes back, and a note that still has not
-   sounded by the end of the rest is replaced by one sounded now. */
 let audioContext: AudioContext | null = null;
 let scheduledChime: {
-  /** `Date.now()` stamp the note is meant for. */
   at: number;
-  /** Audio-clock time the note is actually queued for. */
   startAt: number;
   ctx: AudioContext;
   cancel: () => void;
@@ -45,11 +31,8 @@ function getAudioContext(): AudioContext | null {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioContextClass) return null;
-    if (!audioContext || audioContext.state === "closed") audioContext = new AudioContextClass();
-    // A context is suspended — or, on iOS, "interrupted" — by the platform
-    // whenever the app goes to the background; resuming a running one is a no-op.
-    if (audioContext.state !== "running") {
-      void audioContext.resume().catch(() => {});
+    if (!audioContext || audioContext.state === "closed") {
+      audioContext = new AudioContextClass();
     }
     return audioContext;
   } catch {
@@ -63,16 +46,7 @@ function cancelScheduledChime() {
   scheduledChime = null;
 }
 
-/**
- * Queues the two-note chime for `targetTime` (a `Date.now()` stamp, which may
- * be now). Returns false when Web Audio is unavailable, so the caller can fall
- * back to sounding it from the tick that notices the timer ended.
- */
-function scheduleChime(targetTime: number): boolean {
-  cancelScheduledChime();
-  const ctx = getAudioContext();
-  if (!ctx) return false;
-
+function enqueueChimeNodes(ctx: AudioContext, targetTime: number): boolean {
   try {
     const startAt = ctx.currentTime + Math.max(0, (targetTime - Date.now()) / 1000);
     const osc = ctx.createOscillator();
@@ -97,8 +71,6 @@ function scheduleChime(targetTime: number): boolean {
       ctx,
       cancel: () => {
         try {
-          // Stopping before the scheduled start silences a note that has been
-          // queued but has not sounded yet.
           osc.stop(ctx.currentTime);
         } catch {}
         try {
@@ -117,10 +89,29 @@ function scheduleChime(targetTime: number): boolean {
   }
 }
 
-/** Seconds of audio time a queued note may trail its wall-clock moment before it counts as slipped. */
+function scheduleChime(targetTime: number): boolean {
+  cancelScheduledChime();
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+
+  if (ctx.state === "running") {
+    return enqueueChimeNodes(ctx, targetTime);
+  }
+
+  // iOS Safari leaves AudioContext interrupted/suspended on resume: await resume() before reading currentTime.
+  void ctx
+    .resume()
+    .then(() => {
+      if (timer.target === targetTime || targetTime <= Date.now() + 1000) {
+        enqueueChimeNodes(ctx, targetTime);
+      }
+    })
+    .catch(() => {});
+  return true;
+}
+
 const CHIME_SLIP_SECONDS = 0.25;
 
-/** The queued note has not started, and its audio time is behind where the wall clock says it should be. */
 function chimeHasSlipped(): boolean {
   const entry = scheduledChime;
   if (!entry || entry.ctx.currentTime >= entry.startAt) return false;
@@ -128,31 +119,129 @@ function chimeHasSlipped(): boolean {
   return soundsAt - entry.at > CHIME_SLIP_SECONDS * 1000;
 }
 
-/* ── One timer per page, outside React ─────────────────────────────────────
-   The timer sits inside WorkoutCard, which is keyed by date and remounts on
-   every day change, tab switch and loading skeleton — and DayTransition keeps
-   a second copy of the outgoing card mounted while it slides out. Held in
-   component state, each mount had its own countdown: two could finish the same
-   rest (a doubled toast and buzz), and a rest that ended while no copy was
-   mounted was never finished at all. The countdown now lives here, once, and
-   every mounted RestTimer only renders it. */
-
 interface TimerSnapshot {
-  /** `Date.now()` stamp the rest ends at; null when idle or complete. */
+  timerId: string | null;
   target: number | null;
-  /** Length of the rest in seconds; null when idle. */
   total: number | null;
   remaining: number;
 }
 
-const IDLE: TimerSnapshot = { target: null, total: null, remaining: 0 };
+const IDLE: TimerSnapshot = { timerId: null, target: null, total: null, remaining: 0 };
 
 let timer: TimerSnapshot = IDLE;
-let hydrated = false;
+let hydratedKey = "";
 let chimeQueued = false;
 let stopWatching: (() => void) | null = null;
+let wakeLockSentinel: WakeLockSentinel | null = null;
+let wakeLockPending = false;
 const listeners = new Set<() => void>();
 const endHandlers = new Set<{ current?: () => void }>();
+const globalEndCallbacks = new Set<() => void>();
+
+function makeTimerId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `t-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function acquireWakeLock(): Promise<void> {
+  if (
+    typeof navigator === "undefined" ||
+    typeof document === "undefined" ||
+    !("wakeLock" in navigator) ||
+    document.visibilityState !== "visible" ||
+    timer.target === null ||
+    wakeLockSentinel ||
+    wakeLockPending
+  ) {
+    return;
+  }
+  wakeLockPending = true;
+  try {
+    const sentinel = await navigator.wakeLock.request("screen");
+    if (timer.target === null || document.visibilityState !== "visible") {
+      await sentinel.release().catch(() => {});
+      return;
+    }
+    wakeLockSentinel = sentinel;
+    sentinel.addEventListener("release", () => {
+      if (wakeLockSentinel === sentinel) wakeLockSentinel = null;
+    });
+  } catch {
+    // Wake Lock can reject under low-power mode or unpermitted frames
+  } finally {
+    wakeLockPending = false;
+  }
+}
+
+function releaseWakeLock(): void {
+  const s = wakeLockSentinel;
+  wakeLockSentinel = null;
+  if (s) {
+    void s.release().catch(() => {});
+  }
+}
+
+function syncPushTimerSchedule(timerId: string, target: number, totalSeconds: number): void {
+  if (!isPushAlertsEnabledHint()) return;
+  void api
+    .scheduleRestTimerPush({
+      timerId,
+      fireAt: new Date(target).toISOString(),
+      totalSeconds: Math.max(5, Math.min(7200, Math.round(totalSeconds))),
+    })
+    .catch(() => {});
+}
+
+function cancelPushTimerSchedule(keepalive = false): void {
+  if (!isPushAlertsEnabledHint()) return;
+  void api.cancelRestTimerPush({ keepalive }).catch(() => {});
+}
+
+export function subscribeRestTimerEnd(cb: () => void): () => void {
+  hydrate();
+  globalEndCallbacks.add(cb);
+  return () => {
+    globalEndCallbacks.delete(cb);
+  };
+}
+
+export function setRestTimerUser(userId: string): void {
+  if (activeUserId === userId) return;
+  activeUserId = userId;
+  hydratedKey = "";
+  unwatch();
+  releaseWakeLock();
+  cancelScheduledChime();
+  timer = IDLE;
+  hydrate();
+  listeners.forEach((l) => l());
+}
+
+export function clearRestTimerStorage(userId?: string): void {
+  unwatch();
+  releaseWakeLock();
+  cancelScheduledChime();
+  cancelPushTimerSchedule(true);
+  chimeQueued = false;
+  timer = IDLE;
+  if (typeof localStorage !== "undefined") {
+    try {
+      if (userId) {
+        localStorage.removeItem(`${STORAGE_PREFIX}${userId}`);
+      } else {
+        const keys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(STORAGE_PREFIX)) keys.push(k);
+        }
+        for (const k of keys) localStorage.removeItem(k);
+      }
+    } catch {}
+  }
+  listeners.forEach((l) => l());
+}
 
 function secondsLeft(target: number) {
   return Math.max(0, Math.ceil((target - Date.now()) / 1000));
@@ -162,9 +251,12 @@ function setTimer(next: TimerSnapshot) {
   timer = next;
   try {
     if (next.target !== null && next.total !== null) {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ target: next.target, total: next.total }));
+      localStorage.setItem(
+        storageKey(),
+        JSON.stringify({ timerId: next.timerId, target: next.target, total: next.total }),
+      );
     } else {
-      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(storageKey());
     }
   } catch {}
   listeners.forEach((listener) => listener());
@@ -175,8 +267,6 @@ function unwatch() {
   stopWatching = null;
 }
 
-// Every reading is taken from the wall clock, so a throttled or skipped tick
-// costs nothing but a repaint.
 function watch(target: number) {
   unwatch();
 
@@ -188,18 +278,15 @@ function watch(target: number) {
   };
 
   const onReturn = () => {
-    if (document.visibilityState === "visible" && chimeHasSlipped() && timer.target !== null) {
-      chimeQueued = scheduleChime(timer.target);
+    if (document.visibilityState === "visible" && timer.target !== null) {
+      if (chimeHasSlipped()) {
+        chimeQueued = scheduleChime(timer.target);
+      }
+      void acquireWakeLock();
     }
     tick();
   };
 
-  // Three ways to notice, because a background tab defeats any one of them:
-  // the interval paints the count while the page is on screen; the timeout
-  // aims at the end of the rest itself, so completion does not wait for the
-  // next quarter-second tick; and the page-visible handlers re-read the clock
-  // the instant the app comes back, which is what turns a stale countdown into
-  // a finished one on return.
   const interval = window.setInterval(tick, 250);
   const timeout = window.setTimeout(tick, Math.max(0, target - Date.now()) + 30);
   document.addEventListener("visibilitychange", onReturn);
@@ -216,89 +303,105 @@ function watch(target: number) {
 }
 
 function startTimer(seconds: number) {
+  const timerId = makeTimerId();
   const target = Date.now() + seconds * 1000;
   chimeQueued = scheduleChime(target);
-  setTimer({ target, total: seconds, remaining: seconds });
+  setTimer({ timerId, target, total: seconds, remaining: seconds });
   watch(target);
+  void acquireWakeLock();
+  syncPushTimerSchedule(timerId, target, seconds);
 }
 
 function addSeconds(sec: number) {
   if (timer.target === null) return;
+  const timerId = timer.timerId || makeTimerId();
   const target = timer.target + sec * 1000;
-  // The queued note is pinned to the old moment, so it is re-queued rather
-  // than left to sound 30 seconds early — and the end-of-rest timeout is
-  // re-aimed with it, rather than firing at the old end.
+  const total = (timer.total ?? 0) + sec;
   chimeQueued = scheduleChime(target);
-  setTimer({ target, total: (timer.total ?? 0) + sec, remaining: secondsLeft(target) });
+  setTimer({ timerId, target, total, remaining: secondsLeft(target) });
   watch(target);
+  void acquireWakeLock();
+  syncPushTimerSchedule(timerId, target, total);
 }
 
 function dismissTimer() {
   unwatch();
+  releaseWakeLock();
   cancelScheduledChime();
+  cancelPushTimerSchedule(true);
   chimeQueued = false;
   setTimer(IDLE);
+}
+
+function notifyCompletionListeners() {
+  for (const cb of globalEndCallbacks) cb();
+  for (const handler of endHandlers) {
+    if (handler.current) {
+      handler.current();
+    }
+  }
 }
 
 function finishTimer() {
   if (timer.target === null) return;
   unwatch();
+  releaseWakeLock();
+  cancelPushTimerSchedule(true);
 
-  // Only when Web Audio could not take the note ahead of time, or the note it
-  // took has slipped behind a suspended audio clock — otherwise it has already
-  // sounded, on the beat, however late this tick is.
   if (!chimeQueued || chimeHasSlipped()) scheduleChime(Date.now());
   chimeQueued = false;
 
-  setTimer({ target: null, total: timer.total, remaining: 0 });
+  setTimer({ timerId: null, target: null, total: timer.total, remaining: 0 });
 
   try {
-    // Vibration is ignored while the page is hidden, so it lands here, on the
-    // tick that notices, rather than with the queued note.
     navigator.vibrate?.([150, 80, 150]);
   } catch {}
 
-  // Every mounted copy passes the same handler, so exactly one of them runs.
-  for (const handler of endHandlers) {
-    if (handler.current) {
-      handler.current();
-      break;
-    }
-  }
+  notifyCompletionListeners();
 }
 
+let eventListenerAttached = false;
+
 function hydrate() {
-  if (hydrated) return;
-  hydrated = true;
+  if (typeof window === "undefined") return;
+  const key = storageKey();
+  if (hydratedKey === key) return;
+  hydratedKey = key;
 
-  // Listen for global custom event to trigger timer from set completion
-  window.addEventListener("start-rest-timer", (e: Event) => {
-    const customEvent = e as CustomEvent<{ seconds?: number }>;
-    startTimer(customEvent.detail?.seconds ?? 90);
-  });
+  if (!eventListenerAttached) {
+    eventListenerAttached = true;
+    window.addEventListener("start-rest-timer", (e: Event) => {
+      const customEvent = e as CustomEvent<{ seconds?: number }>;
+      startTimer(customEvent.detail?.seconds ?? 90);
+    });
+  }
 
-  // Restore a timer that was running before a reload.
   try {
-    const stored = sessionStorage.getItem(STORAGE_KEY);
+    const stored = localStorage.getItem(key);
     if (!stored) return;
-    const { target, total } = JSON.parse(stored);
+    const parsed = JSON.parse(stored) as { timerId?: unknown; target?: unknown; total?: unknown };
+    const { target, total } = parsed;
+    const timerId = typeof parsed.timerId === "string" && parsed.timerId ? parsed.timerId : makeTimerId();
     if (typeof target !== "number" || typeof total !== "number") {
-      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(key);
       return;
     }
 
     const left = secondsLeft(target);
     if (left > 0) {
-      // No note is queued: a context opened outside a user gesture would be
-      // suspended and silent, so the chime falls back to the finishing tick.
       chimeQueued = false;
-      setTimer({ target, total, remaining: left });
+      setTimer({ timerId, target, total, remaining: left });
       watch(target);
+      void acquireWakeLock();
     } else {
-      // It ran out while the page was away. Report it finished instead of
-      // discarding it silently — an empty preset row reads as "the timer
-      // never ran", which is the opposite of what happened.
-      setTimer({ target: null, total, remaining: 0 });
+      // Completed while the PWA was killed or backgrounded
+      cancelPushTimerSchedule(true);
+      setTimer({ timerId: null, target: null, total, remaining: 0 });
+      scheduleChime(Date.now());
+      try {
+        navigator.vibrate?.([150, 80, 150]);
+      } catch {}
+      notifyCompletionListeners();
     }
   } catch {}
 }
@@ -321,8 +424,6 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
     getServerSnapshot,
   );
 
-  // The parent passes an inline arrow, so its identity changes on every render
-  // of WorkoutCard; the store reads it through a ref instead.
   const onTimerEndRef = useRef(onTimerEnd);
   useEffect(() => {
     onTimerEndRef.current = onTimerEnd;
@@ -350,21 +451,30 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
       >
         <div className="flex items-center gap-1.5 text-ink-faint">
           <Timer size={14} className="text-ink-dim" aria-hidden="true" />
-          <span className="font-semibold tracking-wider uppercase text-2xs">Rest Timer</span>
+          <span className="text-2xs font-semibold uppercase tracking-wider">Rest Timer</span>
         </div>
         <div className="flex items-center gap-1">
-          {PRESETS.map((sec) => (
-            <button
-              key={sec}
-              type="button"
-              onClick={() => startTimer(sec)}
-              className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded px-2.5 py-1 text-xs text-ink-dim hover:text-ink transition-colors"
-              style={{ background: "var(--panel)", border: "1px solid var(--line)" }}
-              aria-label={`Start ${sec < 60 ? `${sec} seconds` : `${sec / 60} minutes`} rest`}
-            >
-              <span className="num">{sec < 60 ? `${sec}s` : `${sec / 60}m`}</span>
-            </button>
-          ))}
+          {PRESETS.map((sec) => {
+            const mins = sec / 60;
+            const label =
+              sec < 60
+                ? `${sec} seconds`
+                : mins === 1
+                  ? "1 minute"
+                  : `${mins} minutes`;
+            return (
+              <button
+                key={sec}
+                type="button"
+                onClick={() => startTimer(sec)}
+                className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded px-2.5 py-1 text-xs text-ink-dim transition-colors hover:text-ink"
+                style={{ background: "var(--panel)", border: "1px solid var(--line)" }}
+                aria-label={`Start ${label} rest`}
+              >
+                <span className="num">{sec < 60 ? `${sec}s` : `${mins}m`}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
     );
@@ -376,8 +486,7 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
   return (
     <div
       role="timer"
-      aria-live="polite"
-      aria-atomic="true"
+      aria-live="off"
       className="motion-state-enter relative flex items-center justify-between overflow-hidden border-t px-3 py-2.5 text-xs transition-colors"
       style={{
         borderColor: "var(--line)",
@@ -386,7 +495,7 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
     >
       {/* Background progress track */}
       <div
-        className="absolute bottom-0 left-0 top-0 w-full origin-left opacity-15 transition-transform duration-300 pointer-events-none"
+        className="pointer-events-none absolute bottom-0 left-0 top-0 w-full origin-left opacity-15 transition-transform duration-300"
         style={{
           transform: `scaleX(${progress / 100})`,
           background: isComplete ? "var(--ok)" : "var(--accent)",
@@ -400,18 +509,16 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
           aria-hidden="true"
         />
         {isComplete ? (
-          <span className="text-xs font-semibold tracking-wide" style={{ color: "var(--ok)" }}>
+          <span
+            role="status"
+            aria-live="polite"
+            className="text-xs font-semibold tracking-wide"
+            style={{ color: "var(--ok)" }}
+          >
             Rest Complete
           </span>
         ) : (
-          // Hidden from the live region: a figure that changes every second
-          // would have a screen reader read the whole bar out once a second.
-          // The region then has exactly one thing to announce — the end of the
-          // rest — which is the part a user cannot see coming.
-          <span
-            aria-hidden="true"
-            className="num text-sm font-semibold tracking-tight text-ink"
-          >
+          <span className="num text-sm font-semibold tracking-tight text-ink">
             {formatTime(remainingSeconds)}
           </span>
         )}
@@ -422,7 +529,7 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
           <button
             type="button"
             onClick={() => addSeconds(30)}
-            className="min-h-[36px] flex items-center gap-1 rounded px-2 py-1 text-2xs text-ink-dim hover:text-ink transition-colors"
+            className="flex min-h-[36px] items-center gap-1 rounded px-2 py-1 text-2xs text-ink-dim transition-colors hover:text-ink"
             style={{ background: "var(--panel-2)", border: "1px solid var(--line)" }}
             aria-label="Add 30 seconds to rest"
           >
@@ -434,7 +541,7 @@ export default function RestTimer({ onTimerEnd }: RestTimerProps) {
           type="button"
           onClick={dismissTimer}
           aria-label="Dismiss timer"
-          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded p-1 text-ink-faint hover:text-ink transition-colors"
+          className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded p-1 text-ink-faint transition-colors hover:text-ink"
         >
           <X size={16} aria-hidden="true" />
         </button>

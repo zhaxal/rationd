@@ -13,7 +13,12 @@ import {
   type ClientWorkout,
   type ExerciseStats,
 } from "@/lib/api-client";
-import { parseWorkoutNote, formatWorkoutNote, calculateSessionStats } from "@/lib/workout-parser";
+import {
+  parseWorkoutNote,
+  formatWorkoutNote,
+  calculateSessionStats,
+  calculate1RM,
+} from "@/lib/workout-parser";
 import {
   MUSCLE_GROUPS,
   type MuscleGroupFilter,
@@ -121,6 +126,7 @@ export default function WorkoutCard({
   const [loading, setLoading] = useState<boolean>(initial.loading);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState<number>(0);
+  const [forceEditorOpen, setForceEditorOpen] = useState<boolean>(false);
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "unsaved">(
     initial.saveStatus,
   );
@@ -151,6 +157,7 @@ export default function WorkoutCard({
     setExerciseStats(next.exerciseStats);
     setLoading(next.loading);
     setLoadError(null);
+    setForceEditorOpen(false);
     setSaveStatus(next.saveStatus);
     setConfirmDelete(false);
     setShowDetails(false);
@@ -166,7 +173,12 @@ export default function WorkoutCard({
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSaveRef = useRef<PendingWorkoutSave | null>(null);
+  const editSeqRef = useRef<number>(0);
   const hasEditedRef = useRef<boolean>(false);
+  const activeIdentityRef = useRef({ userId, date });
+  useEffect(() => {
+    activeIdentityRef.current = { userId, date };
+  }, [userId, date]);
   const onWorkoutSavedRef = useRef(onWorkoutSaved);
   useEffect(() => {
     onWorkoutSavedRef.current = onWorkoutSaved;
@@ -198,9 +210,136 @@ export default function WorkoutCard({
     };
   }, [date, userId]);
 
+  // Save workout to backend with sequence guard so older requests never discard newer local drafts
+  const persistWorkout = useCallback(
+    async (
+      noteToSave: string,
+      titleToSave: string,
+      targetUserId: string,
+      targetDate: string,
+      saveSeq: number,
+    ) => {
+      if (!noteToSave.trim()) return;
+      if (saveSeq === editSeqRef.current) {
+        pendingSaveRef.current = null;
+      }
+      if (targetUserId === userId && targetDate === date) {
+        setSaveStatus("saving");
+      }
+      try {
+        const res = await api.saveWorkout({
+          date: targetDate,
+          title: titleToSave,
+          rawNote: noteToSave,
+          source: "ui",
+        });
+        const stats = res.exerciseStats || {};
+        setCachedWorkout(targetUserId, targetDate, {
+          workout: res.workout,
+          exerciseStats: stats,
+        });
+        const isStillLatest =
+          targetUserId === activeIdentityRef.current.userId &&
+          targetDate === activeIdentityRef.current.date &&
+          saveSeq === editSeqRef.current;
+        if (isStillLatest) {
+          clearWorkoutDraft(targetUserId, targetDate);
+          setWorkout(res.workout);
+          setExerciseStats(stats);
+          setSaveStatus("saved");
+        }
+        onWorkoutSaved?.();
+      } catch (err) {
+        console.error("Failed to save workout", err);
+        if (
+          targetUserId === activeIdentityRef.current.userId &&
+          targetDate === activeIdentityRef.current.date &&
+          saveSeq === editSeqRef.current
+        ) {
+          pendingSaveRef.current = {
+            userId: targetUserId,
+            date: targetDate,
+            title: titleToSave,
+            rawNote: noteToSave,
+          };
+          setSaveStatus("unsaved");
+        }
+        onToast("Could not save workout to server — preserved in draft");
+      }
+    },
+    [userId, date, onToast, onWorkoutSaved],
+  );
+
+  // Flush dirty note via fetch({ keepalive: true }) on PWA backgrounding / pagehide
+  useEffect(() => {
+    const flushKeepalive = () => {
+      const pending = pendingSaveRef.current;
+      if (!pending || !pending.rawNote.trim()) return;
+      if (
+        pending.userId !== activeIdentityRef.current.userId ||
+        pending.date !== activeIdentityRef.current.date
+      ) {
+        return;
+      }
+      const seqAtSend = editSeqRef.current;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      try {
+        void fetch("/api/workouts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          keepalive: true,
+          body: JSON.stringify({
+            date: pending.date,
+            title: pending.title,
+            rawNote: pending.rawNote,
+            source: "ui",
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((res) => {
+            if (!res?.workout) return;
+            setCachedWorkout(pending.userId, pending.date, {
+              workout: res.workout,
+              exerciseStats: res.exerciseStats || {},
+            });
+            if (
+              seqAtSend === editSeqRef.current &&
+              pending.userId === activeIdentityRef.current.userId &&
+              pending.date === activeIdentityRef.current.date
+            ) {
+              clearWorkoutDraft(pending.userId, pending.date);
+              setWorkout(res.workout);
+              setSaveStatus("saved");
+            }
+            onWorkoutSavedRef.current?.();
+          })
+          .catch(() => {
+            pendingSaveRef.current = pending;
+          });
+      } catch {
+        pendingSaveRef.current = pending;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushKeepalive();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", flushKeepalive);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", flushKeepalive);
+    };
+  }, []);
+
   // Load workout from server or local draft, flushing any pending edit on day change
   useEffect(() => {
     let cancelled = false;
+    let draftSyncTimer: ReturnType<typeof setTimeout> | null = null;
     hasEditedRef.current = false;
 
     api
@@ -230,6 +369,18 @@ export default function WorkoutCard({
               setTitle(draft.title);
               setRawNote(draft.rawNote);
               setSaveStatus("unsaved");
+              if (draft.rawNote.trim() && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+                const seq = ++editSeqRef.current;
+                pendingSaveRef.current = {
+                  userId,
+                  date,
+                  title: draft.title,
+                  rawNote: draft.rawNote,
+                };
+                draftSyncTimer = setTimeout(() => {
+                  if (!cancelled) void persistWorkout(draft.rawNote, draft.title, userId, date, seq);
+                }, 350);
+              }
             } else {
               if (draft) clearWorkoutDraft(userId, date);
               setWorkout(res.workout);
@@ -242,6 +393,18 @@ export default function WorkoutCard({
             setTitle(draft.title);
             setRawNote(draft.rawNote);
             setSaveStatus("unsaved");
+            if (draft.rawNote.trim() && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+              const seq = ++editSeqRef.current;
+              pendingSaveRef.current = {
+                userId,
+                date,
+                title: draft.title,
+                rawNote: draft.rawNote,
+              };
+              draftSyncTimer = setTimeout(() => {
+                if (!cancelled) void persistWorkout(draft.rawNote, draft.title, userId, date, seq);
+              }, 350);
+            }
           } else {
             setWorkout(null);
             setTitle("Workout");
@@ -260,6 +423,7 @@ export default function WorkoutCard({
 
     return () => {
       cancelled = true;
+      if (draftSyncTimer) clearTimeout(draftSyncTimer);
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -284,13 +448,20 @@ export default function WorkoutCard({
               workout: res.workout,
               exerciseStats: res.exerciseStats || {},
             });
-            clearWorkoutDraft(pending.userId, pending.date);
+            if (
+              pending.userId !== activeIdentityRef.current.userId ||
+              pending.date !== activeIdentityRef.current.date
+            ) {
+              clearWorkoutDraft(pending.userId, pending.date);
+            }
             onWorkoutSavedRef.current?.();
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.error("Failed to flush workout save on unmount", err);
+          });
       }
     };
-  }, [userId, date, reloadSeq]);
+  }, [userId, date, reloadSeq, persistWorkout]);
 
   const searchKey = `${exerciseSearchQuery}\0${selectedMuscleGroup}`;
 
@@ -301,7 +472,7 @@ export default function WorkoutCard({
     const key = `${exerciseSearchQuery}\0${selectedMuscleGroup}`;
     const timer = setTimeout(() => {
       api
-        .searchExercises(exerciseSearchQuery, selectedMuscleGroup)
+        .searchExercises(exerciseSearchQuery, selectedMuscleGroup, { includeSummary: false })
         .then((res) => {
           if (!cancelled) {
             setSearchResult({
@@ -328,49 +499,25 @@ export default function WorkoutCard({
   const suggestedExercises = searchResult.key === searchKey ? searchResult.exercises : [];
   const searchFailed = searchResult.key === searchKey && searchResult.error;
 
-  // Save workout to backend
-  const persistWorkout = useCallback(
-    async (noteToSave: string, titleToSave: string, targetUserId: string, targetDate: string) => {
-      if (!noteToSave.trim()) return;
-      pendingSaveRef.current = null;
-      setSaveStatus("saving");
-      try {
-        const res = await api.saveWorkout({
-          date: targetDate,
-          title: titleToSave,
-          rawNote: noteToSave,
-          source: "ui",
-        });
-        const stats = res.exerciseStats || {};
-        setCachedWorkout(targetUserId, targetDate, {
-          workout: res.workout,
-          exerciseStats: stats,
-        });
-        clearWorkoutDraft(targetUserId, targetDate);
-        if (targetUserId === userId && targetDate === date) {
-          setWorkout(res.workout);
-          setExerciseStats(stats);
-          setSaveStatus("saved");
-        }
-        onWorkoutSaved?.();
-      } catch (err) {
-        console.error("Failed to save workout", err);
-        if (targetUserId === userId && targetDate === date) {
-          setSaveStatus("unsaved");
-        }
-        onToast("Could not save workout to server — preserved in draft");
-      }
-    },
-    [userId, date, onToast, onWorkoutSaved],
-  );
-
   // Debounced auto-save on change
   const handleNoteChange = (newText: string, titleOverride?: string) => {
     const effectiveTitle = titleOverride ?? title;
     hasEditedRef.current = true;
+    const seq = ++editSeqRef.current;
     setRawNote(newText);
-    setSaveStatus("unsaved");
 
+    if (!newText.trim()) {
+      clearWorkoutDraft(userId, date);
+      pendingSaveRef.current = null;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      setSaveStatus(workout ? "unsaved" : "saved");
+      return;
+    }
+
+    setSaveStatus("unsaved");
     writeWorkoutDraft(userId, date, {
       title: effectiveTitle,
       rawNote: newText,
@@ -385,30 +532,41 @@ export default function WorkoutCard({
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
-      void persistWorkout(newText, effectiveTitle, userId, date);
+      void persistWorkout(newText, effectiveTitle, userId, date, seq);
     }, 1200);
   };
 
   const handleTitleChange = (newTitle: string) => {
     hasEditedRef.current = true;
+    const seq = ++editSeqRef.current;
     setTitle(newTitle);
-    setSaveStatus("unsaved");
 
+    // Keep any leading `# Heading` synced with title input so server parser doesn't revert it.
+    let updatedRawNote = rawNote;
+    if (/^\s*#\s+[^\n]*/.test(rawNote)) {
+      const cleanTitle = newTitle.trim() || "Workout";
+      updatedRawNote = rawNote.replace(/^(\s*#\s+)[^\n]*/, `$1${cleanTitle}`);
+      if (updatedRawNote !== rawNote) {
+        setRawNote(updatedRawNote);
+      }
+    }
+
+    setSaveStatus("unsaved");
     writeWorkoutDraft(userId, date, {
       title: newTitle,
-      rawNote,
+      rawNote: updatedRawNote,
     });
     pendingSaveRef.current = {
       userId,
       date,
       title: newTitle,
-      rawNote,
+      rawNote: updatedRawNote,
     };
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
-      void persistWorkout(rawNote, newTitle, userId, date);
+      void persistWorkout(updatedRawNote, newTitle, userId, date, seq);
     }, 1200);
   };
 
@@ -439,6 +597,7 @@ export default function WorkoutCard({
     setWorkout(null);
     setTitle("Workout");
     setRawNote("");
+    setForceEditorOpen(false);
     setSaveStatus("saved");
     deleteCachedWorkout(userId, date);
     setConfirmDelete(false);
@@ -496,9 +655,13 @@ export default function WorkoutCard({
     }
   };
 
-  // One-tap format
+  // One-tap format (refuses to wipe unparsed freeform text)
   const handleFormatNote = () => {
     const parsed = parseWorkoutNote(rawNote, unit);
+    if (rawNote.trim().length > 0 && parsed.exercises.length === 0) {
+      onToast("No set lines detected yet — kept your note intact");
+      return;
+    }
     const formatted = formatWorkoutNote(parsed);
     handleNoteChange(formatted);
     onToast("Note formatted");
@@ -557,7 +720,7 @@ export default function WorkoutCard({
     ),
   );
 
-  const hasContent = rawNote.trim().length > 0 || workout !== null;
+  const hasContent = forceEditorOpen || rawNote.trim().length > 0 || workout !== null;
 
   if (loading && showSkeleton) {
     return <WorkoutDaySkeleton date={date} />;
@@ -653,7 +816,10 @@ export default function WorkoutCard({
           <div className="pt-1 text-center">
             <button
               type="button"
-              onClick={() => handleNoteChange("Bench Press\n- ")}
+              onClick={() => {
+                setForceEditorOpen(true);
+                handleNoteChange("Bench Press\n- ");
+              }}
               className="btn btn-ghost text-xs text-ink-dim hover:text-ink"
             >
               Start blank workout note
@@ -700,6 +866,31 @@ export default function WorkoutCard({
           >
             {saveStatus === "saving" ? "· saving…" : saveStatus === "saved" ? "· saved" : "· draft"}
           </span>
+          {saveStatus === "unsaved" && rawNote.trim().length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (saveTimerRef.current) {
+                  clearTimeout(saveTimerRef.current);
+                  saveTimerRef.current = null;
+                }
+                const seq = editSeqRef.current;
+                void persistWorkout(rawNote, title, userId, date, seq);
+              }}
+              className="cell-btn text-2xs font-semibold uppercase tracking-wider text-accent hover:underline"
+            >
+              Save
+            </button>
+          )}
+          {saveStatus === "unsaved" && !rawNote.trim() && workout !== null && (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              className="cell-btn text-2xs font-semibold uppercase tracking-wider text-over hover:underline"
+            >
+              Clear day?
+            </button>
+          )}
 
           {parsedPreview.exercises.length > 0 && (
             <>
@@ -972,7 +1163,14 @@ export default function WorkoutCard({
                   const stat = exerciseStats[ex.normalized];
                   const hitPr =
                     Boolean(stat && stat.bestWeightKg > 0) &&
-                    ex.sets.some((s) => !s.isWarmup && toKg(s.weight, s.unit) >= stat!.bestWeightKg);
+                    ex.sets.some((s) => {
+                      if (s.isWarmup) return false;
+                      const kg = toKg(s.weight, s.unit);
+                      return (
+                        kg > stat!.bestWeightKg ||
+                        calculate1RM(kg, s.reps) > stat!.best1RMKg
+                      );
+                    });
                   return (
                     <div
                       key={idx}

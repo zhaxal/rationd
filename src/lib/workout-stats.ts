@@ -1,5 +1,5 @@
 import type { Kysely } from "kysely";
-import { db } from "@/database";
+import { db, isUniqueConstraintError } from "@/database";
 import type { DB } from "@/types/db";
 import { generateId } from "./get-user";
 import { lookupMuscleGroup } from "./default-exercises";
@@ -186,6 +186,116 @@ export async function loadSerializedWorkout(
   };
 }
 
+export async function loadSerializedWorkoutsBatch(
+  executor: Kysely<DB>,
+  workoutIds: string[],
+): Promise<SerializedWorkout[]> {
+  if (workoutIds.length === 0) return [];
+  const workouts = await executor
+    .selectFrom("workout")
+    .selectAll()
+    .where("id", "in", workoutIds)
+    .execute();
+  if (workouts.length === 0) return [];
+
+  const foundIds = workouts.map((w) => w.id);
+  const wes = await executor
+    .selectFrom("workout_exercise as we")
+    .innerJoin("exercise as e", "e.id", "we.exercise_id")
+    .select([
+      "we.id as we_id",
+      "we.workout_id as we_workout_id",
+      "we.exercise_id as we_exercise_id",
+      "we.sort_order as we_sort_order",
+      "we.notes as we_notes",
+      "e.id as ex_id",
+      "e.user_id as ex_user_id",
+      "e.name as ex_name",
+      "e.normalized as ex_normalized",
+      "e.muscle_group as ex_muscle_group",
+      "e.created_at as ex_created_at",
+      "e.updated_at as ex_updated_at",
+    ])
+    .where("we.workout_id", "in", foundIds)
+    .orderBy("we.sort_order", "asc")
+    .execute();
+
+  const weIds = wes.map((w) => w.we_id);
+  const sets =
+    weIds.length > 0
+      ? await executor
+          .selectFrom("workout_set")
+          .selectAll()
+          .where("workout_exercise_id", "in", weIds)
+          .orderBy("set_number", "asc")
+          .execute()
+      : [];
+
+  const setsByWe = new Map<string, SerializedWorkoutSet[]>();
+  for (const s of sets) {
+    const item: SerializedWorkoutSet = {
+      id: s.id,
+      workoutExerciseId: s.workout_exercise_id,
+      setNumber: s.set_number,
+      weight: s.weight,
+      unit: s.unit,
+      reps: s.reps,
+      isWarmup: Boolean(s.is_warmup),
+      isBodyweight: Boolean(s.is_bodyweight),
+      rpe: s.rpe,
+      notes: s.notes,
+      createdAt: s.created_at,
+    };
+    const arr = setsByWe.get(s.workout_exercise_id);
+    if (arr) arr.push(item);
+    else setsByWe.set(s.workout_exercise_id, [item]);
+  }
+
+  const wesByWorkout = new Map<string, SerializedWorkoutExercise[]>();
+  for (const w of wes) {
+    const item: SerializedWorkoutExercise = {
+      id: w.we_id,
+      workoutId: w.we_workout_id,
+      exerciseId: w.we_exercise_id,
+      order: w.we_sort_order,
+      notes: w.we_notes,
+      exercise: {
+        id: w.ex_id,
+        userId: w.ex_user_id,
+        name: w.ex_name,
+        normalized: w.ex_normalized,
+        muscleGroup: w.ex_muscle_group,
+        createdAt: w.ex_created_at,
+        updatedAt: w.ex_updated_at,
+      },
+      sets: setsByWe.get(w.we_id) ?? [],
+    };
+    const arr = wesByWorkout.get(w.we_workout_id);
+    if (arr) arr.push(item);
+    else wesByWorkout.set(w.we_workout_id, [item]);
+  }
+
+  const byId = new Map<string, SerializedWorkout>();
+  for (const workout of workouts) {
+    byId.set(workout.id, {
+      id: workout.id,
+      userId: workout.user_id,
+      date: workout.date,
+      title: workout.title,
+      rawNote: workout.raw_note,
+      notes: workout.notes,
+      source: workout.source,
+      createdAt: workout.created_at,
+      updatedAt: workout.updated_at,
+      exercises: wesByWorkout.get(workout.id) ?? [],
+    });
+  }
+
+  return workoutIds
+    .map((id) => byId.get(id))
+    .filter((w): w is SerializedWorkout => w !== undefined);
+}
+
 export const MAX_EXERCISES_PER_WORKOUT = 50;
 export const MAX_SETS_PER_EXERCISE = 50;
 
@@ -250,21 +360,49 @@ export async function upsertWorkoutForDay(
 
   if (!existing) {
     workoutId = generateId();
-    await trx
-      .insertInto("workout")
-      .values({
-        id: workoutId,
-        user_id: userId,
-        date: workoutUtcDate,
-        title: resolvedTitle,
-        raw_note: rawNote,
-        notes: parsed.notes ?? null,
-        source: source ?? "ui",
-        created_at: now,
-        updated_at: now,
-      })
-      .execute();
-    status = "created";
+    try {
+      await trx
+        .insertInto("workout")
+        .values({
+          id: workoutId,
+          user_id: userId,
+          date: workoutUtcDate,
+          title: resolvedTitle,
+          raw_note: rawNote,
+          notes: parsed.notes ?? null,
+          source: source ?? "ui",
+          created_at: now,
+          updated_at: now,
+        })
+        .execute();
+      status = "created";
+    } catch (err) {
+      if (!isUniqueConstraintError(err)) throw err;
+      const raced = await trx
+        .selectFrom("workout")
+        .selectAll()
+        .where("user_id", "=", userId)
+        .where("date", ">=", start.toISOString())
+        .where("date", "<", end.toISOString())
+        .orderBy("created_at", "desc")
+        .executeTakeFirst();
+      if (!raced) throw err;
+      if (!overwrite) return { status: "skipped", workout: null, parsed };
+      workoutId = raced.id;
+      await trx.deleteFrom("workout_exercise").where("workout_id", "=", workoutId).execute();
+      await trx
+        .updateTable("workout")
+        .set({
+          title: resolvedTitle,
+          raw_note: rawNote,
+          notes: parsed.notes ?? null,
+          source: source ?? raced.source,
+          updated_at: now,
+        })
+        .where("id", "=", workoutId)
+        .execute();
+      status = "updated";
+    }
   } else {
     if (!overwrite) {
       return { status: "skipped", workout: null, parsed };
@@ -310,18 +448,30 @@ export async function upsertWorkoutForDay(
         .execute();
     } else {
       exerciseId = generateId();
-      await trx
-        .insertInto("exercise")
-        .values({
-          id: exerciseId,
-          user_id: userId,
-          name: parsedEx.name,
-          normalized: parsedEx.normalized,
-          muscle_group: inferredMuscle,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
+      try {
+        await trx
+          .insertInto("exercise")
+          .values({
+            id: exerciseId,
+            user_id: userId,
+            name: parsedEx.name,
+            normalized: parsedEx.normalized,
+            muscle_group: inferredMuscle,
+            created_at: now,
+            updated_at: now,
+          })
+          .execute();
+      } catch (err) {
+        if (!isUniqueConstraintError(err)) throw err;
+        const racedEx = await trx
+          .selectFrom("exercise")
+          .select(["id", "muscle_group"])
+          .where("user_id", "=", userId)
+          .where("normalized", "=", parsedEx.normalized)
+          .executeTakeFirst();
+        if (!racedEx) throw err;
+        exerciseId = racedEx.id;
+      }
     }
 
     const weId = generateId();
@@ -689,7 +839,8 @@ export async function getWorkoutMacroSummary(
 ): Promise<MacroWorkoutSummary> {
   const today = todayInTz(timezone);
   const { end } = dayBoundsInTz(today, timezone);
-  const since = new Date(end.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+  const sinceCalDate = shiftCalendarDate(today, -days);
+  const since = dayBoundsInTz(sinceCalDate, timezone).start.toISOString();
 
   const workouts = await db
     .selectFrom("workout")

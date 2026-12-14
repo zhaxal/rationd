@@ -201,19 +201,47 @@ export default function TrendsCard({ trends, goals, range, onRangeChange, onSetG
     </div>
   );
 
-  // Charts of nothing are worse than no charts: flat zero bars and six zeroed
-  // meters read as a measurement rather than an absence.
+  // Charts of nothing are worse than no charts — except when weight readings exist even before food logs.
   if (logged.length === 0) {
     return (
-      <section className="panel overflow-x-clip p-3">
-        {header}
-        <p className="mt-3 text-sm text-ink-dim">
-          {range === "all" ? "Nothing logged yet." : "Nothing logged in this window."}
-        </p>
-        <p className="mt-1 text-xs text-ink-faint">
-          Averages, goal adherence and the meal split all appear once a day has entries.
-        </p>
-      </section>
+      <div className="space-y-2">
+        <section className="panel overflow-x-clip p-3">
+          {header}
+          <p className="mt-3 text-sm text-ink-dim">
+            {range === "all" ? "No food logged yet." : "No food logged in this window."}
+          </p>
+          <p className="mt-1 text-xs text-ink-faint">
+            Averages, goal adherence and the meal split appear once a day has food entries.
+          </p>
+        </section>
+
+        {weightSeries.length >= 2 && (
+          <section className="panel overflow-x-clip p-3">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="text-2xs font-semibold uppercase tracking-wider text-ink-dim">
+                Weight trend ({goals.weightUnit})
+              </h2>
+              {weightDelta !== null && (
+                <span className="num text-xs font-semibold text-ink">
+                  {weightDelta > 0 ? "+" : ""}
+                  {round1(weightDelta)} {goals.weightUnit}
+                </span>
+              )}
+            </div>
+            <div className="mt-2 h-28 overflow-hidden">
+              <LineChart
+                data={trends.weight.map((d) => ({ value: d.value }))}
+                ariaLabel={`Weight trend across ${weightSeries.length} readings`}
+                color="var(--accent)"
+              />
+            </div>
+            <div className="mt-1 flex justify-between text-2xs text-ink-faint">
+              <span className="num">{shortDate(trends.weight[0].date)}</span>
+              <span className="num">{shortDate(trends.weight[trends.weight.length - 1].date)}</span>
+            </div>
+          </section>
+        )}
+      </div>
     );
   }
 
@@ -344,7 +372,7 @@ export default function TrendsCard({ trends, goals, range, onRangeChange, onSetG
                 </>
               ) : null}
               {/* Min/median/max are always per day, whatever the bars group into. */}
-              {grainNote ? " Min, median and max below are per day." : null}
+              {grainNote ? " Min, median and max above are per day." : null}
             </>
           )}
         </p>

@@ -1,28 +1,39 @@
 import type { IncomingMessage } from "node:http";
 import { MUSCLE_GROUPS } from "./default-exercises";
+import { isTrustedProxyEnv } from "./get-user";
 import { MEALS, QUANTITY_UNITS, SERVING_UNITS, WEIGHT_UNITS } from "./units";
 
 const HOST_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
 
 export function resolvePublicOrigin(req: IncomingMessage): string {
-  const configured = process.env.PUBLIC_ORIGIN?.trim();
-  if (configured) {
+  for (const candidate of [
+    process.env.PUBLIC_ORIGIN,
+    process.env.BETTER_AUTH_URL,
+    process.env.AMPLIFY_APP_URL,
+  ]) {
+    const configured = candidate?.trim();
+    if (!configured) continue;
     try {
       return new URL(configured).origin;
     } catch {
-      // Ignore malformed PUBLIC_ORIGIN
+      // Ignore malformed origin URL
     }
   }
 
+  const trustProxy = isTrustedProxyEnv();
   const protoRaw = req.headers["x-forwarded-proto"];
+  const forwardedProto = trustProxy
+    ? (Array.isArray(protoRaw) ? protoRaw[0] : protoRaw)
+        ?.split(",")[0]
+        ?.trim()
+        .toLowerCase()
+    : undefined;
   const hostRaw = req.headers["x-forwarded-host"];
-  const forwardedProto = (Array.isArray(protoRaw) ? protoRaw[0] : protoRaw)
-    ?.split(",")[0]
-    ?.trim()
-    .toLowerCase();
-  const forwardedHost = (Array.isArray(hostRaw) ? hostRaw[0] : hostRaw)
-    ?.split(",")[0]
-    ?.trim();
+  const forwardedHost = trustProxy
+    ? (Array.isArray(hostRaw) ? hostRaw[0] : hostRaw)
+        ?.split(",")[0]
+        ?.trim()
+    : undefined;
 
   if (
     (forwardedProto === "http" || forwardedProto === "https") &&
@@ -34,7 +45,15 @@ export function resolvePublicOrigin(req: IncomingMessage): string {
 
   const host = req.headers.host;
   if (host && HOST_RE.test(host)) {
-    return `http://${host}`;
+    const isLocalHost =
+      host.startsWith("localhost") ||
+      host.startsWith("127.0.0.1") ||
+      host.startsWith("[::1]");
+    const proto =
+      forwardedProto === "https" || (!isLocalHost && process.env.NODE_ENV === "production")
+        ? "https"
+        : "http";
+    return `${proto}://${host}`;
   }
   return "http://localhost:3000";
 }
@@ -921,32 +940,68 @@ export function buildOpenApiDocument(baseUrl?: string) {
           },
         },
       },
+      "/ai/attachments": {
+        post: {
+          tags: ["AI"],
+          summary: "Stage a compressed image attachment prior to sending an AI chat turn",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["mediaType", "dataBase64"],
+            properties: {
+              mediaType: { type: "string", enum: ["image/jpeg", "image/png", "image/webp", "image/gif"] },
+              dataBase64: { type: "string", description: "Base64-encoded image bytes" },
+              filename: { type: "string" },
+            },
+          }),
+          responses: {
+            "201": jsonResponse("Staged attachment metadata", {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                mediaType: { type: "string" },
+                byteSize: { type: "integer" },
+                expiresAt: { type: "string", format: "date-time" },
+              },
+            }),
+            "401": unauthorizedResp,
+            "413": { description: "Attachment exceeds size limit" },
+            "422": validationResp,
+          },
+        },
+        delete: {
+          tags: ["AI"],
+          summary: "Delete a staged image attachment",
+          parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+          responses: {
+            "200": jsonResponse("Deleted", { type: "object", properties: { ok: { type: "boolean" } } }),
+            "401": unauthorizedResp,
+            "422": validationResp,
+          },
+        },
+      },
       "/ai/chat": {
         post: {
           tags: ["AI"],
-          summary: "Run an in-app AI assistant turn with MCP tools, web nutrition search, and photo support",
+          summary: "Run a durable streaming AI assistant turn (detaches cleanly on client suspend)",
           requestBody: jsonBody({
             type: "object",
             required: ["messages"],
             properties: {
+              runId: { type: "string", description: "Optional idempotency run ID for reconnect/replay" },
               currentDate: { type: "string", example: "2026-12-13" },
               messages: {
                 type: "array",
                 items: {
                   type: "object",
-                  required: ["role", "text"],
+                  required: ["role", "parts"],
                   properties: {
+                    id: { type: "string" },
                     role: { type: "string", enum: ["user", "assistant"] },
-                    text: { type: "string" },
-                    images: {
+                    parts: {
                       type: "array",
                       items: {
                         type: "object",
-                        required: ["mimeType", "data"],
-                        properties: {
-                          mimeType: { type: "string" },
-                          data: { type: "string" },
-                        },
+                        description: "AI SDK UIMessage part (text, file with data: or attachment:// URL, or tool call)",
                       },
                     },
                   },
@@ -955,18 +1010,55 @@ export function buildOpenApiDocument(baseUrl?: string) {
             },
           }),
           responses: {
-            "200": jsonResponse("AI response", {
-              type: "object",
-              properties: {
-                reply: { type: "string" },
-                toolCalls: { type: "array", items: { type: "object" } },
-                mutated: { type: "object" },
-              },
-            }),
+            "200": {
+              description: "UI message Server-Sent Events stream (replays immediately if runId already completed)",
+              content: { "text/event-stream": { schema: { type: "string" } } },
+            },
             "400": validationResp,
             "401": unauthorizedResp,
+            "409": jsonResponse("Run already in progress or had partial side effects", errRef),
+            "413": { description: "Attachment payload exceeds limit" },
             "422": validationResp,
             "429": { description: "Rate limited" },
+          },
+        },
+      },
+      "/ai/runs": {
+        get: {
+          tags: ["AI"],
+          summary: "List recent durable AI chat runs for the signed-in user",
+          responses: {
+            "200": jsonResponse("Recent runs", {
+              type: "object",
+              properties: {
+                runs: { type: "array", items: { type: "object" } },
+              },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
+      },
+      "/ai/runs/{id}": {
+        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+        get: {
+          tags: ["AI"],
+          summary: "Get status and accumulated output of a durable AI chat run",
+          responses: {
+            "200": jsonResponse("Run details", { type: "object" }),
+            "401": unauthorizedResp,
+            "404": notFoundResp,
+          },
+        },
+        delete: {
+          tags: ["AI"],
+          summary: "Cancel a running durable AI chat run",
+          responses: {
+            "200": jsonResponse("Cancelled", {
+              type: "object",
+              properties: { ok: { type: "boolean" }, status: { type: "string" } },
+            }),
+            "401": unauthorizedResp,
+            "404": notFoundResp,
           },
         },
       },
@@ -991,6 +1083,163 @@ export function buildOpenApiDocument(baseUrl?: string) {
             "401": unauthorizedResp,
             "422": validationResp,
             "429": { description: "Rate limited" },
+          },
+        },
+      },
+      "/push/config": {
+        get: {
+          tags: ["Push"],
+          summary: "Get Web Push configuration and device subscription status",
+          responses: {
+            "200": jsonResponse("Push configuration", {
+              type: "object",
+              properties: {
+                configured: { type: "boolean" },
+                publicKey: { type: ["string", "null"] },
+                subscribed: { type: "boolean" },
+                subscriptionCount: { type: "integer" },
+                deliveryMode: { type: "string", enum: ["qstash", "local", "external"] },
+              },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
+      },
+      "/push/subscribe": {
+        post: {
+          tags: ["Push"],
+          summary: "Register or update a browser Web Push subscription",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["endpoint", "keys"],
+            properties: {
+              endpoint: { type: "string", format: "uri" },
+              keys: {
+                type: "object",
+                required: ["p256dh", "auth"],
+                properties: {
+                  p256dh: { type: "string" },
+                  auth: { type: "string" },
+                },
+              },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("Subscribed", {
+              type: "object",
+              properties: { ok: { type: "boolean" }, id: { type: "string" } },
+            }),
+            "400": validationResp,
+            "401": unauthorizedResp,
+            "422": validationResp,
+          },
+        },
+        delete: {
+          tags: ["Push"],
+          summary: "Remove one or all Web Push subscriptions for the signed-in user",
+          requestBody: jsonBody({
+            type: "object",
+            properties: { endpoint: { type: "string" } },
+          }),
+          responses: {
+            "200": jsonResponse("Unsubscribed", {
+              type: "object",
+              properties: {
+                ok: { type: "boolean" },
+                deletedCount: { type: "integer" },
+                remainingCount: { type: "integer" },
+              },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
+      },
+      "/push/test": {
+        post: {
+          tags: ["Push"],
+          summary: "Send a test Web Push alert to registered devices",
+          responses: {
+            "200": jsonResponse("Test push result", {
+              type: "object",
+              properties: {
+                ok: { type: "boolean" },
+                delivered: { type: "integer" },
+                failed: { type: "integer" },
+                pruned: { type: "integer" },
+              },
+            }),
+            "401": unauthorizedResp,
+            "404": notFoundResp,
+            "429": { description: "Rate limited" },
+            "503": { description: "VAPID keys not configured" },
+          },
+        },
+      },
+      "/push/timer": {
+        post: {
+          tags: ["Push"],
+          summary: "Schedule or reschedule a rest-timer lock-screen Web Push alert",
+          requestBody: jsonBody({
+            type: "object",
+            required: ["timerId", "fireAt", "totalSeconds"],
+            properties: {
+              timerId: { type: "string" },
+              fireAt: { type: "string", format: "date-time" },
+              totalSeconds: { type: "integer", minimum: 5, maximum: 7200 },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("Timer alert scheduled", {
+              type: "object",
+              properties: {
+                ok: { type: "boolean" },
+                scheduled: { type: "boolean" },
+                deliveryMode: { type: "string", enum: ["qstash", "local", "external"] },
+                timerId: { type: "string" },
+                fireAt: { type: "string", format: "date-time" },
+              },
+            }),
+            "400": validationResp,
+            "401": unauthorizedResp,
+            "422": validationResp,
+          },
+        },
+        delete: {
+          tags: ["Push"],
+          summary: "Cancel any scheduled rest-timer Web Push alert for the user",
+          responses: {
+            "200": jsonResponse("Cancelled", {
+              type: "object",
+              properties: { ok: { type: "boolean" } },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
+      },
+      "/push/dispatch": {
+        post: {
+          tags: ["Push"],
+          summary: "Dispatch due rest-timer Web Push notifications (worker/scheduler endpoint)",
+          security: [{ BearerAuth: [] }],
+          requestBody: jsonBody({
+            type: "object",
+            properties: {
+              userId: { type: "string" },
+              timerId: { type: "string" },
+            },
+          }),
+          responses: {
+            "200": jsonResponse("Dispatch summary", {
+              type: "object",
+              properties: {
+                ok: { type: "boolean" },
+                dispatched: { type: "integer" },
+                delivered: { type: "integer" },
+                pruned: { type: "integer" },
+              },
+            }),
+            "401": unauthorizedResp,
+            "503": { description: "PUSH_DISPATCH_SECRET not configured" },
           },
         },
       },

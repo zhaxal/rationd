@@ -1,49 +1,92 @@
+import crypto from "node:crypto";
 import type { NextApiRequest, NextApiResponse } from "next";
-import { pipeUIMessageStreamToResponse, type UIMessage } from "ai";
+import {
+  createUIMessageStream,
+  JsonToSseTransformStream,
+  UI_MESSAGE_STREAM_HEADERS,
+  type UIMessage,
+  type UIMessageChunk,
+} from "ai";
 import { db } from "@/database";
-import { decryptSecret } from "@/lib/ai-crypto";
+import { AiCryptoError, decryptSecret } from "@/lib/ai-crypto";
 import {
   AiConfigError,
   AiProviderError,
   createAiChatStream,
+  formatStreamError,
   isAiProvider,
 } from "@/lib/ai-provider";
-import { getAuthUser, RateLimiter } from "@/lib/get-user";
+import {
+  activeRunControllers,
+  AiRunError,
+  ALLOWED_ATTACHMENT_MIME,
+  ATTACHMENT_REF_RE,
+  checkpointRun,
+  finishRun,
+  isRunAborted,
+  MAX_RESOLVED_IMAGE_CHARS,
+  resolveAttachmentRefs,
+  RUN_ID_RE,
+  startOrLookupRun,
+  type SerializedAiRun,
+} from "@/lib/ai-runs";
+import { checkSameOriginCsrf, getAuthUser, RateLimiter } from "@/lib/get-user";
 import { isValidCalendarDate } from "@/lib/time";
 
 export const config = {
   api: {
     bodyParser: {
-      sizeLimit: "8mb",
+      sizeLimit: "5mb",
     },
   },
 };
 
-const ALLOWED_IMAGE_MIME = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-]);
-
 const MAX_MESSAGES = 20;
+const MAX_PARTS_PER_MESSAGE = 40;
 const MAX_TEXT_LEN = 20_000;
 const MAX_IMAGES_PER_MESSAGE = 4;
-const MAX_TOTAL_IMAGE_CHARS = 6_000_000;
+const KEEP_ALIVE_MS = 12_000;
+
+const SSE_ANTI_BUFFER_HEADERS: Record<string, string> = {
+  "Cache-Control": "private, no-cache, no-transform",
+  "Content-Encoding": "none",
+  "X-Accel-Buffering": "no",
+};
 
 const aiChatLimiter = new RateLimiter(30, 15 * 60 * 1000);
 
-function validateUiMessages(rawMessages: unknown): { ok: true; messages: UIMessage[] } | { ok: false; status: number; error: string } {
+function validateDataImageUrl(url: string, mediaType: string): boolean {
+  const prefix = `data:${mediaType};base64,`;
+  if (!url.startsWith(prefix)) return false;
+  const payload = url.slice(prefix.length);
+  return payload.length > 0 && payload.length <= MAX_RESOLVED_IMAGE_CHARS;
+}
+
+function validateUiMessages(
+  rawMessages: unknown,
+): { ok: true; messages: UIMessage[] } | { ok: false; status: number; error: string } {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
     return {
       ok: false,
       status: 422,
-      error: `messages must be a non-empty array`,
+      error: "messages must be a non-empty array",
     };
   }
 
-  // Keep only the last MAX_MESSAGES turns to stay within context/payload bounds
-  const sliced = rawMessages.slice(-MAX_MESSAGES);
+  let sliced = rawMessages.slice(-MAX_MESSAGES);
+  // Drop any leading assistant message after slicing (Anthropic rejects conversations not starting with user).
+  while (
+    sliced.length > 0 &&
+    sliced[0] &&
+    typeof sliced[0] === "object" &&
+    (sliced[0] as { role?: unknown }).role === "assistant"
+  ) {
+    sliced = sliced.slice(1);
+  }
+  if (sliced.length === 0) {
+    return { ok: false, status: 422, error: "messages must contain at least one user message" };
+  }
+
   let totalImageChars = 0;
   const validated: UIMessage[] = [];
 
@@ -57,6 +100,13 @@ function validateUiMessages(rawMessages: unknown): { ok: true; messages: UIMessa
     }
     if (!Array.isArray(m.parts)) {
       return { ok: false, status: 422, error: "Each message must have a parts array" };
+    }
+    if (m.parts.length > MAX_PARTS_PER_MESSAGE) {
+      return {
+        ok: false,
+        status: 422,
+        error: `Each message may contain at most ${MAX_PARTS_PER_MESSAGE} parts`,
+      };
     }
 
     let textLen = 0;
@@ -88,19 +138,30 @@ function validateUiMessages(rawMessages: unknown): { ok: true; messages: UIMessa
             error: `At most ${MAX_IMAGES_PER_MESSAGE} images per message`,
           };
         }
-        if (typeof p.mediaType !== "string" || !ALLOWED_IMAGE_MIME.has(p.mediaType)) {
+        if (typeof p.mediaType !== "string" || !ALLOWED_ATTACHMENT_MIME.has(p.mediaType)) {
           return { ok: false, status: 422, error: "Unsupported image mediaType" };
         }
-        if (typeof p.url !== "string" || !p.url.startsWith("data:")) {
-          return { ok: false, status: 422, error: "Image attachment must be a data URL" };
+        if (typeof p.url !== "string") {
+          return { ok: false, status: 422, error: "Image attachment URL is required" };
         }
-        totalImageChars += p.url.length;
-        if (totalImageChars > MAX_TOTAL_IMAGE_CHARS) {
+        const isAttachmentRef = ATTACHMENT_REF_RE.test(p.url);
+        const isDataUrl = validateDataImageUrl(p.url, p.mediaType);
+        if (!isAttachmentRef && !isDataUrl) {
           return {
             ok: false,
-            status: 413,
-            error: "Total image attachment size exceeds limit",
+            status: 422,
+            error: "Image attachment must be a staged attachment:// ref or base64 data URL matching mediaType",
           };
+        }
+        if (isDataUrl) {
+          totalImageChars += p.url.length;
+          if (totalImageChars > MAX_RESOLVED_IMAGE_CHARS) {
+            return {
+              ok: false,
+              status: 413,
+              error: "Total image attachment size exceeds limit",
+            };
+          }
         }
       }
     }
@@ -109,6 +170,183 @@ function validateUiMessages(rawMessages: unknown): { ok: true; messages: UIMessa
   }
 
   return { ok: true, messages: validated };
+}
+
+function buildReplayStream(run: SerializedAiRun) {
+  const msg = run.responseMessage;
+  const msgId = msg?.id || `run-${run.id}`;
+
+  return createUIMessageStream({
+    execute: async ({ writer }) => {
+      writer.write({ type: "start", messageId: msgId });
+      let textIdx = 0;
+
+      for (const rawPart of msg?.parts ?? []) {
+        const part = rawPart as Record<string, unknown>;
+        const type = typeof part.type === "string" ? part.type : "";
+
+        if (type === "step-start") {
+          writer.write({ type: "start-step" });
+          continue;
+        }
+        if (type === "text" && typeof part.text === "string" && part.text.length > 0) {
+          const textId = `replay-text-${textIdx++}`;
+          writer.write({ type: "text-start", id: textId });
+          writer.write({ type: "text-delta", id: textId, delta: part.text });
+          writer.write({ type: "text-end", id: textId });
+          continue;
+        }
+        if (type === "dynamic-tool" || type.startsWith("tool-")) {
+          const toolCallId =
+            typeof part.toolCallId === "string" ? part.toolCallId : `call-${textIdx++}`;
+          const toolName =
+            typeof part.toolName === "string"
+              ? part.toolName
+              : type.startsWith("tool-")
+                ? type.slice(5)
+                : "tool";
+          const isDynamic = type === "dynamic-tool";
+          writer.write({
+            type: "tool-input-available",
+            toolCallId,
+            toolName,
+            input: part.input ?? {},
+            ...(isDynamic ? { dynamic: true } : {}),
+          });
+          if (part.state === "output-error" && typeof part.errorText === "string") {
+            writer.write({
+              type: "tool-output-error",
+              toolCallId,
+              errorText: part.errorText,
+              ...(isDynamic ? { dynamic: true } : {}),
+            });
+          } else if (part.output !== undefined) {
+            writer.write({
+              type: "tool-output-available",
+              toolCallId,
+              output: part.output,
+              ...(isDynamic ? { dynamic: true } : {}),
+            });
+          }
+        }
+      }
+
+      writer.write({ type: "finish", finishReason: "stop" });
+    },
+  });
+}
+
+async function pipeClientSseStream({
+  response,
+  stream,
+  headers,
+  keepAliveMs,
+  drainTimeoutMs = 10_000,
+}: {
+  response: NextApiResponse;
+  stream: ReadableStream<UIMessageChunk>;
+  headers: Record<string, string>;
+  keepAliveMs: number;
+  drainTimeoutMs?: number;
+}): Promise<void> {
+  const mergedHeaders: Record<string, string> = {
+    ...UI_MESSAGE_STREAM_HEADERS,
+    ...headers,
+  };
+  for (const [k, v] of Object.entries(mergedHeaders)) {
+    response.setHeader(k, v);
+  }
+  response.writeHead(200);
+
+  const byteStream = stream
+    .pipeThrough(new JsonToSseTransformStream())
+    .pipeThrough(new TextEncoderStream());
+  const reader = byteStream.getReader();
+
+  let clientDisconnected = Boolean(response.destroyed || response.writableEnded);
+  let onDrainWake: (() => void) | undefined;
+
+  const handleClose = () => {
+    if (response.writableFinished) return;
+    clientDisconnected = true;
+    onDrainWake?.();
+    reader.cancel().catch(() => undefined);
+  };
+
+  response.once("close", handleClose);
+  response.once("error", handleClose);
+  if (clientDisconnected) {
+    handleClose();
+  }
+
+  const keepAliveTimer =
+    keepAliveMs > 0
+      ? setInterval(() => {
+          if (clientDisconnected || response.destroyed || response.writableEnded) {
+            return;
+          }
+          try {
+            response.write(": keep-alive\n\n");
+            (response as { flush?: () => void }).flush?.();
+          } catch {
+            handleClose();
+          }
+        }, keepAliveMs)
+      : null;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || clientDisconnected || response.destroyed || response.writableEnded) {
+        break;
+      }
+
+      let canContinue = true;
+      try {
+        canContinue = response.write(value);
+        (response as { flush?: () => void }).flush?.();
+      } catch {
+        clientDisconnected = true;
+        break;
+      }
+
+      if (clientDisconnected || response.destroyed || response.writableEnded) {
+        break;
+      }
+
+      if (!canContinue) {
+        const drained = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            response.off("drain", onDrain);
+            if (onDrainWake === wake) onDrainWake = undefined;
+            resolve(ok);
+          };
+          const onDrain = () => finish(true);
+          const wake = () => finish(false);
+          const timer = setTimeout(() => finish(false), drainTimeoutMs);
+          onDrainWake = wake;
+          response.once("drain", onDrain);
+        });
+        if (!drained || clientDisconnected || response.destroyed || response.writableEnded) {
+          clientDisconnected = true;
+          break;
+        }
+      }
+    }
+  } finally {
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
+    response.off("close", handleClose);
+    response.off("error", handleClose);
+    if (clientDisconnected || response.destroyed) {
+      await reader.cancel().catch(() => undefined);
+    } else if (!response.writableEnded) {
+      response.end();
+    }
+  }
 }
 
 export default async function handler(
@@ -121,16 +359,11 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
-    return;
-  }
-
-  const gate = aiChatLimiter.hit(user.id);
-  if (!gate.allowed) {
-    res.setHeader("Retry-After", String(gate.retryAfterSec));
-    res.status(429).json({ error: "Too many AI requests — please try again shortly" });
     return;
   }
 
@@ -146,6 +379,12 @@ export default async function handler(
     });
     return;
   }
+
+  let runId = "";
+  let finalized = false;
+  const mutatedTools = new Set<string>();
+  let latestResponseMessage: UIMessage | null = null;
+  let apiKey = "";
 
   try {
     const body = req.body;
@@ -174,15 +413,84 @@ export default async function handler(
       currentDate = b.currentDate;
     }
 
-    const apiKey = decryptSecret(settings.api_key_enc);
-    const abortController = new AbortController();
-    req.on("close", () => {
-      if (!res.writableEnded) {
-        abortController.abort();
+    if (b.runId !== undefined) {
+      if (typeof b.runId !== "string" || !RUN_ID_RE.test(b.runId)) {
+        res.status(422).json({ error: "Invalid runId format" });
+        return;
       }
+      runId = b.runId;
+    } else {
+      runId = crypto.randomUUID();
+    }
+
+    const runLookup = await startOrLookupRun(user.id, {
+      runId,
+      currentDate,
+      messages: checked.messages,
     });
 
-    const stream = await createAiChatStream({
+    if (runLookup.kind === "replay") {
+      await pipeClientSseStream({
+        response: res,
+        stream: buildReplayStream(runLookup.run),
+        keepAliveMs: KEEP_ALIVE_MS,
+        headers: {
+          ...SSE_ANTI_BUFFER_HEADERS,
+          "X-AI-Run-Id": runId,
+          "X-AI-Run-Status": "completed",
+        },
+      }).catch(() => undefined);
+      return;
+    }
+
+    if (runLookup.kind === "in_progress") {
+      res.status(409).json({
+        error: "This AI request is already running.",
+        runId,
+        status: "running",
+      });
+      return;
+    }
+
+    if (runLookup.kind === "partial_conflict") {
+      res.status(409).json({
+        error: "This AI request already saved changes before failing.",
+        runId,
+        status: runLookup.run.status,
+        mutated: runLookup.run.mutated,
+        responseMessage: runLookup.run.responseMessage,
+      });
+      return;
+    }
+
+    if (runLookup.kind === "conflict") {
+      res.status(409).json({ error: "Invalid runId" });
+      return;
+    }
+
+    // Consume rate-limit quota only for new active executions after validation + replay checks.
+    const gate = aiChatLimiter.hit(user.id);
+    if (!gate.allowed) {
+      await finishRun(user.id, runId, {
+        status: "error",
+        mutatedTools,
+        errorMessage: "Too many AI requests — please try again shortly",
+      }).catch(() => undefined);
+      finalized = true;
+      res.setHeader("Retry-After", String(gate.retryAfterSec));
+      res.status(429).json({ error: "Too many AI requests — please try again shortly" });
+      return;
+    }
+
+    const resolvedMessages = await resolveAttachmentRefs(user.id, checked.messages);
+    apiKey = decryptSecret(settings.api_key_enc);
+
+    // IMPORTANT: Never abort on req/res socket close — mobile PWAs suspend connections on backgrounding.
+    // Execution only aborts via explicit user cancel (DELETE /api/ai/runs/[id]) or timeout.
+    const abortController = new AbortController();
+    activeRunControllers.set(runId, abortController);
+
+    const uiStream = await createAiChatStream({
       user: {
         id: user.id,
         timezone: user.timezone,
@@ -194,27 +502,131 @@ export default async function handler(
         baseUrl: settings.base_url,
         apiKey,
       },
-      messages: checked.messages,
+      messages: resolvedMessages,
       currentDate,
       abortSignal: abortController.signal,
+      originalMessages: checked.messages,
+      generateMessageId: () => `run-${runId}`,
+      onBeforeToolExecute: async () => {
+        if (abortController.signal.aborted || (await isRunAborted(user.id, runId))) {
+          abortController.abort();
+          throw new Error("Stopped by user");
+        }
+      },
+      onToolSucceeded: (toolName) => {
+        mutatedTools.add(toolName);
+      },
+      onStepEnd: async ({ responseMessage }) => {
+        latestResponseMessage = responseMessage;
+        await checkpointRun(user.id, runId, {
+          responseMessage,
+          mutatedTools,
+        }).catch((err) => {
+          console.error("Failed to checkpoint AI run:", err);
+        });
+      },
+      onEnd: async ({ responseMessage, isAborted, outcome }) => {
+        latestResponseMessage = responseMessage;
+        const status =
+          isAborted || outcome.status === "aborted"
+            ? "aborted"
+            : outcome.status === "failed"
+              ? "error"
+              : "completed";
+        const errorMessage =
+          outcome.status === "failed"
+            ? formatStreamError(outcome.error, apiKey)
+            : isAborted || outcome.status === "aborted"
+              ? "Stopped by user"
+              : null;
+        await finishRun(user.id, runId, {
+          status,
+          responseMessage,
+          mutatedTools,
+          errorMessage,
+        }).catch((err) => {
+          console.error("Failed to finalize AI run:", err);
+        });
+        finalized = true;
+      },
     });
 
-    await pipeUIMessageStreamToResponse({
+    const [clientBranch, durableBranch] = uiStream.tee();
+
+    const durablePromise = (async () => {
+      const reader = durableBranch.getReader();
+      try {
+        while (true) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      } catch (streamErr) {
+        if (!finalized) {
+          await finishRun(user.id, runId, {
+            status: abortController.signal.aborted ? "aborted" : "error",
+            responseMessage: latestResponseMessage,
+            mutatedTools,
+            errorMessage: abortController.signal.aborted
+              ? "Stopped by user"
+              : formatStreamError(streamErr, apiKey),
+          }).catch(() => undefined);
+          finalized = true;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    })();
+
+    const pipePromise = pipeClientSseStream({
       response: res,
-      stream,
+      stream: clientBranch,
+      keepAliveMs: KEEP_ALIVE_MS,
+      headers: {
+        ...SSE_ANTI_BUFFER_HEADERS,
+        "X-AI-Run-Id": runId,
+      },
+    }).catch(() => {
+      // Client disconnected / PWA suspended: ignore socket write/cancel errors while durableBranch finishes.
     });
+
+    await Promise.allSettled([pipePromise, durablePromise]);
     return;
   } catch (err) {
+    if (runId && !finalized) {
+      const msg =
+        err instanceof AiConfigError ||
+        err instanceof AiProviderError ||
+        err instanceof AiCryptoError ||
+        err instanceof AiRunError
+          ? err.message
+          : formatStreamError(err, apiKey);
+      await finishRun(user.id, runId, {
+        status: "error",
+        responseMessage: latestResponseMessage,
+        mutatedTools,
+        errorMessage: msg,
+      }).catch(() => undefined);
+    }
+
     if (res.headersSent) {
       if (!res.writableEnded) res.end();
       return;
     }
-    if (err instanceof AiConfigError || err instanceof AiProviderError) {
+    if (
+      err instanceof AiConfigError ||
+      err instanceof AiProviderError ||
+      err instanceof AiCryptoError ||
+      err instanceof AiRunError
+    ) {
       res.status(err.status).json({ error: err.message });
       return;
     }
     console.error("Error in ai/chat handler:", err);
     res.status(500).json({ error: "Internal Server Error" });
     return;
+  } finally {
+    if (runId) {
+      activeRunControllers.delete(runId);
+    }
   }
 }

@@ -128,7 +128,7 @@ const markdownComponents: Components = {
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-accent underline underline-offset-2"
+          className="prose-link text-accent underline underline-offset-2"
         >
           {children}
         </a>
@@ -145,6 +145,7 @@ const markdownComponents: Components = {
         <input
           type="checkbox"
           checked={Boolean(checked)}
+          disabled
           readOnly
           className="mr-1.5 align-middle accent-accent"
         />
@@ -162,12 +163,12 @@ function ChatMarkdownImpl({
   isAnimating?: boolean;
 }) {
   return (
-    <div className="space-y-2 text-sm leading-relaxed text-ink">
+    <div className="min-w-0 space-y-2 break-words text-sm leading-relaxed text-ink">
       <Streamdown
         components={markdownComponents}
         controls={false}
         isAnimating={isAnimating}
-        mode={isAnimating ? "streaming" : "static"}
+        mode="streaming"
         linkSafety={{ enabled: false }}
       >
         {text}

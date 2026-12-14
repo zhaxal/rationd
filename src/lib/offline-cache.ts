@@ -36,8 +36,11 @@ export interface DaySnapshot {
   weightLogs: WeightLog[];
 }
 
+export const MAX_SNAPSHOT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 export function readSnapshot(): DaySnapshot | null {
   try {
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(KEY);
     if (!raw) return null;
     const snap = JSON.parse(raw) as Partial<DaySnapshot> | null;
@@ -49,6 +52,7 @@ export function readSnapshot(): DaySnapshot | null {
       !snap.date ||
       typeof snap.at !== "number" ||
       !Number.isFinite(snap.at) ||
+      Date.now() - snap.at > MAX_SNAPSHOT_AGE_MS ||
       !Array.isArray(snap.entries) ||
       !snap.goals ||
       typeof snap.goals !== "object" ||

@@ -1,5 +1,5 @@
 import bcrypt from "bcryptjs";
-import { db } from "../src/database";
+import { db, dbType } from "../src/database";
 import { generateApiKey, generateId } from "../src/lib/get-user";
 
 async function seed() {
@@ -26,7 +26,7 @@ async function seed() {
         id: userId,
         name: "demo",
         email,
-        emailVerified: 0,
+        emailVerified: dbType === "postgres" ? false : 0,
         createdAt: now,
         updatedAt: now,
         api_key: generateApiKey(),

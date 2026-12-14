@@ -80,6 +80,8 @@
 
 html {
   background: var(--bg);
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
 }
 
 html,
@@ -91,6 +93,7 @@ body,
 body {
   background: var(--bg);
   color: var(--ink);
+  overscroll-behavior-y: none;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-family:
@@ -155,6 +158,24 @@ body::before {
   }
 }
 
+button,
+a,
+input,
+select,
+textarea,
+[role="button"] {
+  touch-action: manipulation;
+}
+
+nav,
+.motion-nav-tab,
+.btn,
+.glyph-btn,
+.motion-segment {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* ── Motion ────────────────────────────────────────────────────────────────
    This interface is an instrument, so movement describes a reading settling,
    not a page performing for the user. The shared layer stays on composited
@@ -202,10 +223,6 @@ body::before {
 .motion-cross-fade__layer--leaving {
   position: absolute;
   inset: 0;
-}
-
-.motion-cross-fade__layer--entering,
-.motion-cross-fade__layer--leaving {
   pointer-events: none;
 }
 
@@ -242,12 +259,6 @@ body::before {
   pointer-events: none;
 }
 
-.motion-day-layer--entering-left,
-.motion-day-layer--entering-right,
-.motion-day-layer--entering-fade {
-  pointer-events: none;
-}
-
 /* ── Tab cross-fade ───────────────────────────────────────────────────────
    Used by TabCrossFade in app/page.tsx: the outgoing tab surface fades out
    underneath the incoming one. Opacity only — no transform on the container
@@ -264,10 +275,6 @@ body::before {
 .motion-tab-fade__layer--leaving {
   position: absolute;
   inset: 0;
-  pointer-events: none;
-}
-
-.motion-tab-fade__layer--entering {
   pointer-events: none;
 }
 
@@ -999,8 +1006,10 @@ select.field {
   opacity: 0.55;
   cursor: pointer;
 }
-.field[type="date"]:hover::-webkit-calendar-picker-indicator {
-  opacity: 0.9;
+@media (hover: hover) {
+  .field[type="date"]:hover::-webkit-calendar-picker-indicator {
+    opacity: 0.9;
+  }
 }
 .dark .field[type="date"]::-webkit-calendar-picker-indicator {
   filter: invert(1);
@@ -1030,9 +1039,11 @@ select.field {
     border: 1px solid var(--line);
     color: var(--ink-dim);
   }
-  .btn-ghost:hover {
-    color: var(--ink);
-    border-color: var(--ink-faint);
+  @media (hover: hover) {
+    .btn-ghost:hover {
+      color: var(--ink);
+      border-color: var(--ink-faint);
+    }
   }
 }
 
@@ -1044,7 +1055,9 @@ select.field {
      can no longer outrank them — at plain `button` they lost every such match
      and the control shipped at 36px on the one device that needs 44. */
   button:not(.cell-btn),
-  a:not(.cell-btn),
+  a.btn,
+  a[role="button"],
+  nav a,
   input:not([type="checkbox"]):not([type="radio"]),
   select,
   textarea {
@@ -1055,8 +1068,21 @@ select.field {
      day is sized by the range it belongs to, the way a bar is. Forcing 44px on
      30 of them widened the document past the viewport and carried the fixed
      bottom nav off screen with it. */
-  .cell-btn { min-width: 0; min-height: 0; }
-  a { display: inline-flex; align-items: center; }
+  .cell-btn,
+  .prose-link,
+  p a,
+  li a,
+  td a,
+  blockquote a {
+    min-width: 0;
+    min-height: 0;
+  }
+  a.btn,
+  a[role="button"],
+  nav a {
+    display: inline-flex;
+    align-items: center;
+  }
   .glyph-btn { margin: 0; min-width: 44px; min-height: 44px; }
   /* Labels stay subordinate, but 12px survives motion and bright kitchens more
      reliably than the desktop 11px annotation scale. */

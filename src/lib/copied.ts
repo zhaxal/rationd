@@ -43,14 +43,30 @@ interface Tray {
   items: CopiedItem[];
 }
 
+function isValidCopiedItem(raw: unknown): raw is CopiedItem {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  return (
+    typeof o.key === "string" &&
+    typeof o.name === "string" &&
+    typeof o.calories === "number" &&
+    Number.isFinite(o.calories) &&
+    typeof o.mealType === "string" &&
+    typeof o.fromDate === "string" &&
+    typeof o.at === "number"
+  );
+}
+
 function read(): Tray | null {
   try {
+    if (typeof localStorage === "undefined") return memoryTray;
     const raw = localStorage.getItem(KEY);
     if (!raw) return memoryTray;
     const tray = JSON.parse(raw) as Tray;
     if (!tray?.userId || !Array.isArray(tray.items)) return null;
-    memoryTray = tray;
-    return tray;
+    const cleanItems = tray.items.filter(isValidCopiedItem);
+    memoryTray = { userId: tray.userId, items: cleanItems };
+    return memoryTray;
   } catch {
     return memoryTray;
   }
@@ -105,10 +121,25 @@ export function addManyToTray(
   incoming: Omit<CopiedItem, "key" | "at">[],
 ): CopiedItem[] {
   let items = readTray(userId);
-  const batch: CopiedItem[] = incoming.map((item) => ({
+  const now = Date.now();
+  const dedupedIncoming: Omit<CopiedItem, "key" | "at">[] = [];
+  for (const cand of incoming) {
+    if (
+      !dedupedIncoming.some(
+        (x) =>
+          x.name.toLowerCase() === cand.name.toLowerCase() &&
+          x.calories === cand.calories &&
+          x.quantity === cand.quantity &&
+          x.quantityUnit === cand.quantityUnit,
+      )
+    ) {
+      dedupedIncoming.push(cand);
+    }
+  }
+  const batch: CopiedItem[] = dedupedIncoming.map((item, idx) => ({
     ...item,
-    key: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    at: Date.now(),
+    key: `${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+    at: now,
   }));
   items = [...batch, ...items.filter((i) => !batch.some((b) => sameThing(i, b)))].slice(0, LIMIT);
   write({ userId, items });

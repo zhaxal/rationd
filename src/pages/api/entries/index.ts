@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import type { Selectable } from "kysely";
 import { db } from "@/database";
-import { generateId, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateId, getAuthUser } from "@/lib/get-user";
 import { dayBoundsInTz, isValidCalendarDate } from "@/lib/time";
 import {
   isMealType,
@@ -39,7 +39,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -103,7 +104,7 @@ export default async function handler(
         }
 
         const nonNeg = (v: unknown, label: string): number | null => {
-          if (v === undefined) return 0;
+          if (v === undefined || v === null || v === "") return 0;
           const n = parseStrictNumber(v);
           if (n === null || n < 0 || n > 1_000_000) {
             res.status(422).json({ error: `Invalid ${label}` });

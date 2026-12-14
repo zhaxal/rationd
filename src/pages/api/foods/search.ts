@@ -17,7 +17,7 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -56,37 +56,48 @@ export default async function handler(
 
     const data = (await offRes.json()) as { products?: OFFProduct[] };
     const num = (v: unknown) => {
+      if (v === "" || v === null || v === undefined) return NaN;
       const n = typeof v === "string" ? parseFloat(v) : (v as number);
-      return Number.isFinite(n) && n >= 0 ? n : 0;
+      return Number.isFinite(n) && n >= 0 ? n : NaN;
     };
+    const clamp = (n: number, max: number) => (Number.isFinite(n) ? Math.min(max, Math.max(0, n)) : 0);
 
     const results = (data.products ?? [])
       .flatMap((p) => {
         const n = p.nutriments ?? {};
-        const name = [p.product_name, p.brands ? `(${p.brands})` : ""].filter(Boolean).join(" ").trim();
+        const name = [p.product_name, p.brands ? `(${p.brands})` : ""]
+          .filter(Boolean)
+          .join(" ")
+          .trim()
+          .slice(0, 200);
+        const kcalNum = num(n["energy-kcal_100g"]);
+        const kjNum = num(n["energy-kj_100g"]);
+        const pNum = num(n["proteins_100g"]);
+        const cNum = num(n["carbohydrates_100g"]);
+        const fNum = num(n["fat_100g"]);
+
+        const kcalRaw = Number.isFinite(kcalNum)
+          ? kcalNum
+          : Number.isFinite(kjNum)
+            ? kjNum / 4.184
+            : 0;
         const hasNutrition =
-          n["energy-kcal_100g"] != null ||
-          n["energy-kj_100g"] != null ||
-          num(n["proteins_100g"]) > 0 ||
-          num(n["carbohydrates_100g"]) > 0 ||
-          num(n["fat_100g"]) > 0;
-        const kcalRaw =
-          n["energy-kcal_100g"] != null
-            ? num(n["energy-kcal_100g"])
-            : n["energy-kj_100g"] != null
-              ? num(n["energy-kj_100g"]) / 4.184
-              : 0;
+          Number.isFinite(kcalNum) ||
+          Number.isFinite(kjNum) ||
+          (Number.isFinite(pNum) && pNum > 0) ||
+          (Number.isFinite(cNum) && cNum > 0) ||
+          (Number.isFinite(fNum) && fNum > 0);
         if (!name || (!hasNutrition && kcalRaw <= 0)) return [];
         return [
           {
             name,
-            calories: Math.round(kcalRaw),
-            protein: Math.round(num(n["proteins_100g"]) * 10) / 10,
-            carbs: Math.round(num(n["carbohydrates_100g"]) * 10) / 10,
-            fat: Math.round(num(n["fat_100g"]) * 10) / 10,
-            fiber: Math.round(num(n["fiber_100g"]) * 10) / 10,
-            sugar: Math.round(num(n["sugars_100g"]) * 10) / 10,
-            sodium: Math.round(num(n["sodium_100g"]) * 1000),
+            calories: Math.round(clamp(kcalRaw, 10_000)),
+            protein: Math.round(clamp(pNum, 1000) * 10) / 10,
+            carbs: Math.round(clamp(cNum, 1000) * 10) / 10,
+            fat: Math.round(clamp(fNum, 1000) * 10) / 10,
+            fiber: Math.round(clamp(num(n["fiber_100g"]), 1000) * 10) / 10,
+            sugar: Math.round(clamp(num(n["sugars_100g"]), 1000) * 10) / 10,
+            sodium: Math.round(clamp(num(n["sodium_100g"]) * 1000, 100_000)),
           },
         ];
       })

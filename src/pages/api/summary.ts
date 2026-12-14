@@ -36,7 +36,7 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -48,7 +48,8 @@ export default async function handler(
     return;
   }
 
-  const { start, end } = dayBoundsInTz(date, user.timezone);
+  try {
+    const { start, end } = dayBoundsInTz(date, user.timezone);
   const entries = await db
     .selectFrom("food_entry")
     .selectAll()
@@ -74,5 +75,9 @@ export default async function handler(
     }
   }
 
-  res.status(200).json({ date, total, byMeal });
+    res.status(200).json({ date, total, byMeal });
+  } catch (err) {
+    console.error("[api/summary] query error:", err);
+    res.status(500).json({ error: "Failed to load summary" });
+  }
 }

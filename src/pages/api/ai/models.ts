@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { decryptSecret } from "@/lib/ai-crypto";
+import { AiCryptoError, decryptSecret } from "@/lib/ai-crypto";
 import {
   AiConfigError,
   AiProviderError,
@@ -8,7 +8,7 @@ import {
   listProviderModels,
   validateBaseUrl,
 } from "@/lib/ai-provider";
-import { getAuthUser, RateLimiter } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser, RateLimiter } from "@/lib/get-user";
 
 const modelListLimiter = new RateLimiter(20, 15 * 60 * 1000);
 
@@ -22,7 +22,9 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -68,12 +70,16 @@ export default async function handler(
     if (!apiKey) {
       const saved = await db
         .selectFrom("ai_settings")
-        .select(["provider", "api_key_enc"])
+        .select(["provider", "base_url", "api_key_enc"])
         .where("user_id", "=", user.id)
         .executeTakeFirst();
 
-      if (!saved || saved.provider !== provider) {
-        res.status(422).json({ error: "Enter your API key to fetch models for this provider" });
+      if (
+        !saved ||
+        saved.provider !== provider ||
+        (provider === "openai_compatible" && (saved.base_url ?? null) !== baseUrl)
+      ) {
+        res.status(422).json({ error: "Enter your API key to fetch models for this provider or Base URL" });
         return;
       }
       apiKey = decryptSecret(saved.api_key_enc);
@@ -83,7 +89,7 @@ export default async function handler(
     res.status(200).json({ models });
     return;
   } catch (err) {
-    if (err instanceof AiConfigError || err instanceof AiProviderError) {
+    if (err instanceof AiConfigError || err instanceof AiProviderError || err instanceof AiCryptoError) {
       res.status(err.status).json({ error: err.message });
       return;
     }

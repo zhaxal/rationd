@@ -87,7 +87,7 @@ export default function WorkoutSummaryCard({
           <div className="text-2xs text-ink-faint uppercase tracking-wider">Volume</div>
           <div className="num text-sm font-bold text-ink mt-0.5">
             {Math.round(data.totalVolume).toLocaleString()}
-            <span className="text-2xs font-normal text-ink-faint ml-0.5">{weightUnit}</span>
+            <span className="text-2xs font-normal text-ink-faint ml-0.5">{data.displayUnit || weightUnit}</span>
           </div>
         </div>
 

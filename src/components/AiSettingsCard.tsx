@@ -16,6 +16,8 @@ export default function AiSettingsCard() {
   const toast = useToast();
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(false);
+  const [savedProvider, setSavedProvider] = useState<AiProvider | null>(null);
+  const [savedBaseUrl, setSavedBaseUrl] = useState<string>("");
   const [provider, setProvider] = useState<AiProvider>("gemini");
   const [model, setModel] = useState(DEFAULT_MODELS.gemini);
   const [customModel, setCustomModel] = useState(false);
@@ -35,6 +37,8 @@ export default function AiSettingsCard() {
       .then((res) => {
         if (cancelled) return;
         setConfigured(res.configured);
+        setSavedProvider(res.configured ? res.provider : null);
+        setSavedBaseUrl(res.configured ? (res.baseUrl ?? "") : "");
         setProvider(res.provider);
         setModel(res.model);
         const presets = PRESET_MODELS[res.provider] ?? [];
@@ -81,8 +85,19 @@ export default function AiSettingsCard() {
       setError("Base URL is required for OpenAI-compatible providers");
       return;
     }
-    if (!configured && !apiKey.trim()) {
-      setError("Enter your API key");
+    const normBase = provider === "openai_compatible" ? baseUrl.trim().replace(/\/+$/, "") : "";
+    const normSavedBase = savedBaseUrl.trim().replace(/\/+$/, "");
+    const requiresFreshKey =
+      !configured ||
+      (savedProvider !== null && savedProvider !== provider) ||
+      (provider === "openai_compatible" && savedProvider === "openai_compatible" && normBase !== normSavedBase);
+
+    if (requiresFreshKey && !apiKey.trim()) {
+      setError(
+        configured
+          ? "Enter a new API key when changing provider or Base URL"
+          : "Enter your API key",
+      );
       return;
     }
 
@@ -95,6 +110,8 @@ export default function AiSettingsCard() {
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       });
       setConfigured(saved.configured);
+      setSavedProvider(saved.provider);
+      setSavedBaseUrl(saved.baseUrl ?? "");
       setKeyHint(saved.keyHint);
       setApiKey("");
       toast("AI provider settings saved");
@@ -111,6 +128,8 @@ export default function AiSettingsCard() {
     try {
       await api.deleteAiSettings();
       setConfigured(false);
+      setSavedProvider(null);
+      setSavedBaseUrl("");
       setKeyHint(null);
       setApiKey("");
       setProvider("gemini");
@@ -164,6 +183,13 @@ export default function AiSettingsCard() {
       ...(model.trim() && !customModel ? [model.trim()] : []),
     ]),
   );
+
+  const normBase = provider === "openai_compatible" ? baseUrl.trim().replace(/\/+$/, "") : "";
+  const normSavedBase = savedBaseUrl.trim().replace(/\/+$/, "");
+  const keyChangeNeeded =
+    !configured ||
+    (savedProvider !== null && savedProvider !== provider) ||
+    (provider === "openai_compatible" && savedProvider === "openai_compatible" && normBase !== normSavedBase);
 
   return (
     <section className="panel mt-2 p-3">
@@ -298,9 +324,11 @@ export default function AiSettingsCard() {
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={
-              configured
-                ? `Saved (${keyHint ?? "••••"}) — leave blank to keep`
-                : "Paste your API key"
+              keyChangeNeeded
+                ? configured
+                  ? "Enter a new API key for this provider / URL"
+                  : "Paste your API key"
+                : `Saved (${keyHint ?? "••••"}) — leave blank to keep`
             }
             className="field mt-1 w-full"
             disabled={loading || saving}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, type Goals } from "@/lib/api-client";
 import { useAnimatedDisclosure } from "@/lib/useAnimatedDisclosure";
 import Select from "./Select";
@@ -32,12 +32,36 @@ export default function GoalsCard({ goals, latestWeight, onGoalsChange }: Props)
   });
   const [showCalculator, setShowCalculator] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [prevGoals, setPrevGoals] = useState(goals);
+
+  // Keep form state aligned when goals change externally (e.g. AI set_goals or wake refresh).
+  if (goals !== prevGoals) {
+    setPrevGoals(goals);
+    setForm({
+      dailyCalories: goals.dailyCalories?.toString() ?? "",
+      dailyProtein: goals.dailyProtein?.toString() ?? "",
+      dailyCarbs: goals.dailyCarbs?.toString() ?? "",
+      dailyFat: goals.dailyFat?.toString() ?? "",
+      dailyFiber: goals.dailyFiber?.toString() ?? "",
+      dailySugar: goals.dailySugar?.toString() ?? "",
+      dailySodium: goals.dailySodium?.toString() ?? "",
+      weightUnit: goals.weightUnit,
+    });
+    setProfile({
+      sex: goals.sex,
+      birthYear: goals.birthYear,
+      heightCm: goals.heightCm,
+    });
+  }
 
   async function save() {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const { goals: updated } = await api.saveGoals({
-        dailyCalories: form.dailyCalories ? Number(form.dailyCalories) : null,
+        dailyCalories: form.dailyCalories ? Math.round(Number(form.dailyCalories)) : null,
         dailyProtein: form.dailyProtein ? Number(form.dailyProtein) : null,
         dailyCarbs: form.dailyCarbs ? Number(form.dailyCarbs) : null,
         dailyFat: form.dailyFat ? Number(form.dailyFat) : null,
@@ -94,6 +118,7 @@ export default function GoalsCard({ goals, latestWeight, onGoalsChange }: Props)
     } catch (e) {
       toast(e instanceof Error ? e.message : "Failed to save goals", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -154,6 +179,7 @@ export default function GoalsCard({ goals, latestWeight, onGoalsChange }: Props)
                 type="number"
                 min={0}
                 max={max}
+                step={key === "dailyCalories" ? 1 : "any"}
                 value={form[key]}
                 onChange={(e) => setForm({ ...form, [key]: e.target.value })}
                 placeholder="—"
@@ -194,6 +220,7 @@ export default function GoalsCard({ goals, latestWeight, onGoalsChange }: Props)
                     type="number"
                     min={0}
                     max={max}
+                    step="any"
                     value={form[key]}
                     onChange={(e) => setForm({ ...form, [key]: e.target.value })}
                     placeholder="—"

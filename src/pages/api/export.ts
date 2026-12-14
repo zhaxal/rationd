@@ -5,7 +5,7 @@ import { getAuthUser } from "@/lib/get-user";
 import { serializeProduct } from "@/lib/products";
 import { localDateInTz } from "@/lib/time";
 import { BODY_WEIGHT_DECIMALS, fromKg, isWeightUnit, type WeightUnit } from "@/lib/units";
-import { loadSerializedWorkout } from "@/lib/workout-stats";
+import { loadSerializedWorkoutsBatch } from "@/lib/workout-stats";
 import { serializeFoodEntry } from "./entries/index";
 
 export default async function handler(
@@ -18,84 +18,92 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
-  const format = req.query.format === "csv" ? "csv" : "json";
-  const stamp = new Date().toISOString().slice(0, 10);
+  try {
+    const format = req.query.format === "csv" ? "csv" : "json";
+    const stamp = new Date().toISOString().slice(0, 10);
+    const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
 
-  const [entries, weightLogs, favorites, templates, products, workoutRows, exercises] =
-    await Promise.all([
-      db.selectFrom("food_entry").selectAll().where("user_id", "=", user.id).orderBy("consumed_at", "asc").execute(),
-      db.selectFrom("weight_log").selectAll().where("user_id", "=", user.id).orderBy("logged_at", "asc").execute(),
-      db.selectFrom("favorite").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
-      db.selectFrom("meal_template").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
-      db.selectFrom("product").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
-      db.selectFrom("workout").select("id").where("user_id", "=", user.id).orderBy("date", "asc").execute(),
-      db.selectFrom("exercise").selectAll().where("user_id", "=", user.id).orderBy("name", "asc").execute(),
-    ]);
+    if (format === "csv") {
+      const entries = await db
+        .selectFrom("food_entry")
+        .selectAll()
+        .where("user_id", "=", user.id)
+        .orderBy("consumed_at", "asc")
+        .execute();
 
-  const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
+      const csvRow = (values: unknown[]) =>
+        values
+          .map((v) => {
+            let s = String(v ?? "");
+            if (/^[\t\r ]*[=+\-@]/.test(s)) {
+              s = `'${s}`;
+            }
+            return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+          })
+          .join(",");
 
-  if (format === "csv") {
-    const csvRow = (values: unknown[]) =>
-      values
-        .map((v) => {
-          let s = String(v ?? "");
-          if (/^[\t\r ]*[=+\-@]/.test(s)) {
-            s = `'${s}`;
-          }
-          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-        })
-        .join(",");
+      const header = [
+        "consumedAt",
+        "mealType",
+        "name",
+        "calories",
+        "protein_g",
+        "carbs_g",
+        "fat_g",
+        "fiber_g",
+        "sugar_g",
+        "sodium_mg",
+        "quantity",
+        "quantityUnit",
+        "productId",
+        "source",
+      ];
+      const rows = entries.map((e) =>
+        csvRow([
+          e.consumed_at,
+          e.meal_type,
+          e.name,
+          e.calories,
+          e.protein,
+          e.carbs,
+          e.fat,
+          e.fiber,
+          e.sugar,
+          e.sodium,
+          e.quantity,
+          e.quantity_unit,
+          e.product_id,
+          e.source,
+        ]),
+      );
 
-    const header = [
-      "consumedAt",
-      "mealType",
-      "name",
-      "calories",
-      "protein_g",
-      "carbs_g",
-      "fat_g",
-      "fiber_g",
-      "sugar_g",
-      "sodium_mg",
-      "quantity",
-      "quantityUnit",
-      "productId",
-      "source",
-    ];
-    const rows = entries.map((e) =>
-      csvRow([
-        e.consumed_at,
-        e.meal_type,
-        e.name,
-        e.calories,
-        e.protein,
-        e.carbs,
-        e.fat,
-        e.fiber,
-        e.sugar,
-        e.sodium,
-        e.quantity,
-        e.quantity_unit,
-        e.product_id,
-        e.source,
-      ]),
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="diet-entries-${stamp}.csv"`);
+      res.status(200).send([csvRow(header), ...rows].join("\n"));
+      return;
+    }
+
+    const [entries, weightLogs, favorites, templates, products, workoutRows, exercises] =
+      await Promise.all([
+        db.selectFrom("food_entry").selectAll().where("user_id", "=", user.id).orderBy("consumed_at", "asc").execute(),
+        db.selectFrom("weight_log").selectAll().where("user_id", "=", user.id).orderBy("logged_at", "asc").execute(),
+        db.selectFrom("favorite").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
+        db.selectFrom("meal_template").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
+        db.selectFrom("product").selectAll().where("user_id", "=", user.id).orderBy("created_at", "asc").execute(),
+        db.selectFrom("workout").select("id").where("user_id", "=", user.id).orderBy("date", "asc").execute(),
+        db.selectFrom("exercise").selectAll().where("user_id", "=", user.id).orderBy("name", "asc").execute(),
+      ]);
+
+    const workouts = await loadSerializedWorkoutsBatch(
+      db,
+      workoutRows.map((r) => r.id),
     );
-
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="diet-entries-${stamp}.csv"`);
-    res.status(200).send([csvRow(header), ...rows].join("\n"));
-    return;
-  }
-
-  const workouts = (await Promise.all(workoutRows.map((r) => loadSerializedWorkout(db, r.id)))).filter(
-    (w): w is NonNullable<typeof w> => w !== null,
-  );
 
   const payload = {
     exportedAt: new Date().toISOString(),
@@ -184,4 +192,8 @@ export default async function handler(
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="diet-export-${stamp}.json"`);
   res.status(200).send(JSON.stringify(payload, null, 2));
+  } catch (err) {
+    console.error("Error in export GET handler:", err);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

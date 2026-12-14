@@ -1,5 +1,5 @@
 import type { Selectable } from "kysely";
-import { db } from "@/database";
+import { db, isUniqueConstraintError } from "@/database";
 import type { Product } from "@/types/db";
 import { generateId } from "./get-user";
 import { normaliseServing, toBase, type Basis, type ServingUnit } from "./units";
@@ -176,8 +176,7 @@ export async function upsertProduct(
       .executeTakeFirstOrThrow();
     return { product: serializeProduct(created), created: true };
   } catch (err: unknown) {
-    const code = (err as { code?: string })?.code || "";
-    if (code.startsWith("SQLITE_CONSTRAINT")) {
+    if (isUniqueConstraintError(err)) {
       if (cleanBarcode) {
         const raced = await db
           .selectFrom("product")
@@ -211,11 +210,6 @@ interface OFFResponse {
     nutriments?: Record<string, number | string | undefined>;
   };
 }
-
-const nonNegNum = (v: unknown): number => {
-  const n = typeof v === "string" ? parseFloat(v) : typeof v === "number" ? v : NaN;
-  return Number.isFinite(n) && n >= 0 ? n : 0;
-};
 
 export interface OFFBarcodeResult {
   name: string;
@@ -278,35 +272,42 @@ export async function lookupOrFetchBarcode(
   const n = p.nutriments ?? {};
   const isDrink = /\b\d+\s*(ml|l|cl)\b/i.test(p.quantity ?? "");
   const basis: Basis = isDrink ? "100ml" : "100g";
-  const servingQty = nonNegNum(p.serving_quantity);
+  const optNonNeg = (v: unknown): number => {
+    if (v === "" || v === null || v === undefined) return NaN;
+    const x = typeof v === "string" ? parseFloat(v) : typeof v === "number" ? v : NaN;
+    return Number.isFinite(x) && x >= 0 ? x : NaN;
+  };
+  const clamp = (v: number, max: number) => (Number.isFinite(v) ? Math.min(max, Math.max(0, v)) : 0);
 
-  const kcalRaw =
-    n["energy-kcal_100g"] != null
-      ? nonNegNum(n["energy-kcal_100g"])
-      : n["energy-kj_100g"] != null
-        ? nonNegNum(n["energy-kj_100g"]) / 4.184
-        : 0;
+  const servingQty = optNonNeg(p.serving_quantity);
+  const kcalNum = optNonNeg(n["energy-kcal_100g"]);
+  const kjNum = optNonNeg(n["energy-kj_100g"]);
+  const kcalRaw = Number.isFinite(kcalNum)
+    ? kcalNum
+    : Number.isFinite(kjNum)
+      ? kjNum / 4.184
+      : 0;
 
   const offProduct: OFFBarcodeResult = {
-    name: (p.product_name || "").trim() || `Barcode ${code}`,
-    brand: (p.brands || "").split(",")[0]?.trim() || null,
+    name: ((p.product_name || "").trim() || `Barcode ${code}`).slice(0, 200),
+    brand: ((p.brands || "").split(",")[0]?.trim() || "").slice(0, 120) || null,
     barcode: code,
     basis,
-    calories: Math.round(kcalRaw),
-    protein: Math.round(nonNegNum(n["proteins_100g"]) * 10) / 10,
-    carbs: Math.round(nonNegNum(n["carbohydrates_100g"]) * 10) / 10,
-    fat: Math.round(nonNegNum(n["fat_100g"]) * 10) / 10,
-    fiber: Math.round(nonNegNum(n["fiber_100g"]) * 10) / 10,
-    sugar: Math.round(nonNegNum(n["sugars_100g"]) * 10) / 10,
-    sodium: Math.round(nonNegNum(n["sodium_100g"]) * 1000),
-    servingSize: servingQty > 0 ? servingQty : null,
-    servingUnit: servingQty > 0 ? (isDrink ? "ml" : "g") : null,
+    calories: Math.round(clamp(kcalRaw, 10_000)),
+    protein: Math.round(clamp(optNonNeg(n["proteins_100g"]), 1000) * 10) / 10,
+    carbs: Math.round(clamp(optNonNeg(n["carbohydrates_100g"]), 1000) * 10) / 10,
+    fat: Math.round(clamp(optNonNeg(n["fat_100g"]), 1000) * 10) / 10,
+    fiber: Math.round(clamp(optNonNeg(n["fiber_100g"]), 1000) * 10) / 10,
+    sugar: Math.round(clamp(optNonNeg(n["sugars_100g"]), 1000) * 10) / 10,
+    sodium: Math.round(clamp(optNonNeg(n["sodium_100g"]) * 1000, 100_000)),
+    servingSize: Number.isFinite(servingQty) && servingQty > 0 ? Math.min(10_000, servingQty) : null,
+    servingUnit: Number.isFinite(servingQty) && servingQty > 0 ? (isDrink ? "ml" : "g") : null,
   };
 
   if (opts?.autoSave) {
     const hasAnyNutrition =
-      n["energy-kcal_100g"] != null ||
-      n["energy-kj_100g"] != null ||
+      Number.isFinite(kcalNum) ||
+      Number.isFinite(kjNum) ||
       offProduct.calories > 0 ||
       offProduct.protein > 0 ||
       offProduct.carbs > 0 ||

@@ -208,6 +208,7 @@ function ProductEditor({
   const [servingSize, setServingSize] = useState("");
   const [servingUnit, setServingUnit] = useState<ServingUnit>("g");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   // Which product id the fields currently hold, so a background list
   // refresh (same id, new object reference) never clobbers an in-progress
   // edit, but reopening — even the same product — loads its current values.
@@ -235,16 +236,19 @@ function ProductEditor({
   if (!activeProduct) return null;
 
   async function save() {
-    if (!activeProduct) return;
+    if (!activeProduct || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
       const size = Number(servingSize);
       const hasServing = servingSize.trim() !== "" && Number.isFinite(size) && size > 0;
+      const parsedMacros = parseMacros(vals);
       const { product: updated } = await api.updateProduct(activeProduct.id, {
         name: name.trim(),
         brand: brand.trim() || null,
         basis,
-        ...parseMacros(vals),
+        ...parsedMacros,
+        calories: Math.round(parsedMacros.calories),
         servingSize: hasServing ? size : null,
         servingUnit: hasServing ? servingUnit : null,
       });
@@ -252,6 +256,7 @@ function ProductEditor({
     } catch (e) {
       toast(e instanceof Error ? e.message : "Could not save", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -295,7 +300,15 @@ function ProductEditor({
           </span>
           <Select
             value={basis}
-            onChange={(e) => setBasis(e.target.value as Basis)}
+            onChange={(e) => {
+              const nextBasis = e.target.value as Basis;
+              setBasis(nextBasis);
+              if (nextBasis === "100ml" && (servingUnit === "g" || servingUnit === "oz")) {
+                setServingUnit("ml");
+              } else if (nextBasis === "100g" && (servingUnit === "ml" || servingUnit === "floz")) {
+                setServingUnit("g");
+              }
+            }}
             aria-label="Values per"
             className="mt-0.5"
           >

@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db, likeContains } from "@/database";
-import { getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 import { ProductServiceError, serializeProduct, upsertProduct } from "@/lib/products";
 import { isServingUnit, parseStrictNumber, type Basis, type ServingUnit } from "@/lib/units";
 
@@ -9,7 +9,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -17,21 +18,26 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
-      let query = db
-        .selectFrom("product")
-        .selectAll()
-        .where("user_id", "=", user.id)
-        .orderBy("updated_at", "desc");
+      try {
+        const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+        let query = db
+          .selectFrom("product")
+          .selectAll()
+          .where("user_id", "=", user.id)
+          .orderBy("updated_at", "desc");
 
-      if (q) {
-        query = query.where((eb) =>
-          eb.or([likeContains("name", q), likeContains("brand", q)]),
-        );
+        if (q) {
+          query = query.where((eb) =>
+            eb.or([likeContains("name", q), likeContains("brand", q)]),
+          );
+        }
+
+        const rows = await query.execute();
+        res.status(200).json({ products: rows.map(serializeProduct) });
+      } catch (err) {
+        console.error("Error in products GET handler:", err);
+        res.status(500).json({ error: "Internal Server Error" });
       }
-
-      const rows = await query.execute();
-      res.status(200).json({ products: rows.map(serializeProduct) });
       return;
     }
 
@@ -115,8 +121,26 @@ export default async function handler(
           servingGrams = sg;
         }
 
-        const brand = b.brand === undefined ? undefined : b.brand === null ? null : String(b.brand);
-        const barcode = b.barcode === undefined ? undefined : b.barcode === null ? null : String(b.barcode);
+        let brand: string | null | undefined;
+        if (b.brand !== undefined) {
+          if (b.brand === null) brand = null;
+          else if (typeof b.brand !== "string" || b.brand.length > 200) {
+            res.status(422).json({ error: "Invalid brand" });
+            return;
+          } else {
+            brand = b.brand.trim() || null;
+          }
+        }
+        let barcode: string | null | undefined;
+        if (b.barcode !== undefined) {
+          if (b.barcode === null) barcode = null;
+          else if (typeof b.barcode !== "string" || b.barcode.length > 64) {
+            res.status(422).json({ error: "Invalid barcode" });
+            return;
+          } else {
+            barcode = b.barcode.trim() || null;
+          }
+        }
 
         const { product, created } = await upsertProduct(
           user.id,

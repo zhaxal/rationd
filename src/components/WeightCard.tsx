@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, type WeightLog } from "@/lib/api-client";
 import { prettyDate, todayStr } from "@/lib/time-client";
+import { fromKg } from "@/lib/units";
 import { useAnimatedDisclosure } from "@/lib/useAnimatedDisclosure";
 import { LineChart } from "./MiniChart";
 import { useToast } from "./Toast";
@@ -29,6 +30,7 @@ export default function WeightCard({ date, logs, weightUnit, onLogsChange }: Pro
   const toast = useToast();
   const [weight, setWeight] = useState("");
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [isEditing, setIsEditing] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const history = useAnimatedDisclosure(showHistory && logs.length > 0);
@@ -47,28 +49,42 @@ export default function WeightCard({ date, logs, weightUnit, onLogsChange }: Pro
 
   async function logWeight(e: React.FormEvent) {
     e.preventDefault();
-    if (!weight) return;
+    if (!weight || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try {
-      const timestamp = date === todayStr() ? undefined : `${date}T12:00:00.000Z`;
+      let timestamp: string | undefined;
+      if (date !== todayStr()) {
+        const [y, m, d] = date.split("-").map(Number);
+        timestamp = new Date(y, m - 1, d, 12, 0, 0).toISOString();
+      }
       const replacedId = dayLog && isEditing ? dayLog.id : null;
       // Create the replacement before removing the old row so a failed save
       // never permanently deletes the existing reading.
       const { log } = await api.logWeight(Number(weight), timestamp);
+      let replaceDeleteFailed = false;
       if (replacedId) {
-        await api.deleteWeight(replacedId).catch(() => {});
+        await api.deleteWeight(replacedId).catch(() => {
+          replaceDeleteFailed = true;
+        });
       }
-      const remaining = replacedId ? logs.filter((l) => l.id !== replacedId) : logs;
+      const remaining = replacedId && !replaceDeleteFailed ? logs.filter((l) => l.id !== replacedId) : logs;
       const nextLogs = [...remaining, log].sort(
         (a, b) => new Date(a.loggedAt).getTime() - new Date(b.loggedAt).getTime(),
       );
       onLogsChange(nextLogs);
       setWeight("");
       setIsEditing(false);
-      toast(`Weight logged for ${prettyDate(date).toLowerCase()}`);
+      toast(
+        replaceDeleteFailed
+          ? "Saved new weight, but could not remove previous entry"
+          : `Weight logged for ${prettyDate(date).toLowerCase()}`,
+        replaceDeleteFailed ? "error" : "info",
+      );
     } catch (err) {
       toast(err instanceof Error ? err.message : "Failed to log weight", "error");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -77,10 +93,13 @@ export default function WeightCard({ date, logs, weightUnit, onLogsChange }: Pro
     try {
       await api.deleteWeight(doomed.id);
       onLogsChange(logs.filter((l) => l.id !== doomed.id));
+      const restoreUnit = doomed.enteredUnit || "kg";
+      const restoreVal =
+        restoreUnit === "kg" ? doomed.weightKg : fromKg(doomed.weightKg, restoreUnit, 2);
       toast("Weight entry removed", "info", {
         label: "Undo",
         onAct: async () => {
-          await api.logWeight(doomed.weightKg, doomed.loggedAt, "kg");
+          await api.logWeight(restoreVal, doomed.loggedAt, restoreUnit);
           const { logs: fresh } = await api.listWeight();
           onLogsChange(fresh);
         },
@@ -173,7 +192,7 @@ export default function WeightCard({ date, logs, weightUnit, onLogsChange }: Pro
             <input
               type="number"
               step="any"
-              min={0}
+              min={0.1}
               max={weightUnit === "lb" ? 2204 : 1000}
               value={weight}
               onChange={(e) => setWeight(e.target.value)}

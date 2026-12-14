@@ -13,8 +13,30 @@ const themeListeners = new Set<() => void>();
 
 function subscribeTheme(cb: () => void) {
   themeListeners.add(cb);
+  let mq: MediaQueryList | null = null;
+  let onMediaChange: ((e: MediaQueryListEvent) => void) | null = null;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    mq = window.matchMedia("(prefers-color-scheme: dark)");
+    onMediaChange = (e: MediaQueryListEvent) => {
+      try {
+        if (!localStorage.getItem("theme")) {
+          document.documentElement.classList.toggle("dark", e.matches);
+          document
+            .querySelector('meta[name="theme-color"]')
+            ?.setAttribute("content", e.matches ? "#090c11" : "#eceef1");
+          cb();
+        }
+      } catch {
+        // ignore
+      }
+    };
+    mq.addEventListener?.("change", onMediaChange);
+  }
   return () => {
     themeListeners.delete(cb);
+    if (mq && onMediaChange) {
+      mq.removeEventListener?.("change", onMediaChange);
+    }
   };
 }
 

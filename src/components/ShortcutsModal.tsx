@@ -12,7 +12,7 @@ export default function ShortcutsModal({ isOpen, onClose }: Props) {
     { keys: ["←", "→"], label: "Previous / next day" },
     { keys: ["T"], label: "Jump to today" },
     { keys: ["N", "/"], label: "Toggle Add Food" },
-    { keys: ["1", "2", "3"], label: "Switch to Food, Workout, Settings" },
+    { keys: ["1", "2", "3", "4"], label: "Switch to Food, Workout, AI, Settings" },
     { keys: ["?"], label: "Toggle keyboard shortcuts" },
     { keys: ["Esc"], label: "Close dialog" },
   ];

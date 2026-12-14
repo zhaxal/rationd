@@ -4,6 +4,7 @@ import { fromNodeHeaders } from "better-auth/node";
 import { db } from "@/database";
 import { auth } from "@/lib/auth";
 import {
+  checkSameOriginCsrf,
   clientFailures,
   clientIp,
   forwardAuthCookies,
@@ -17,6 +18,23 @@ interface RegisterBody {
   inviteCode?: string;
 }
 
+// Serialize concurrent sign-up attempts on this instance to close the first-user TOCTOU window.
+let signupQueue: Promise<void> = Promise.resolve();
+
+async function withSignupLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = signupQueue;
+  let release!: () => void;
+  signupQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,
@@ -25,12 +43,19 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const status = await getRegistrationStatus();
-      res.status(200).json(status);
-      return;
+      try {
+        const status = await getRegistrationStatus();
+        res.status(200).json(status);
+        return;
+      } catch (error) {
+        console.error("Error in register GET handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+        return;
+      }
     }
 
     case "POST": {
+      if (!checkSameOriginCsrf(req, res)) return;
       try {
         const ipKey = `ip:${clientIp(req)}`;
         const gate = clientFailures.check(ipKey);
@@ -53,50 +78,78 @@ export default async function handler(
           return;
         }
 
-        const regState = await getRegistrationStatus();
-        if (!regState.open) {
-          clientFailures.hit(ipKey);
-          res.status(403).json({ error: "Registration is closed" });
-          return;
-        }
-        if (regState.inviteRequired && !inviteCodeMatches(body.inviteCode)) {
-          clientFailures.hit(ipKey);
-          res.status(403).json({ error: "Invalid invite code" });
-          return;
-        }
+        const result = await withSignupLock(async () => {
+          const regState = await getRegistrationStatus();
+          if (!regState.open) {
+            clientFailures.hit(ipKey);
+            return { kind: "error" as const, status: 403, error: "Registration is closed" };
+          }
+          if (regState.inviteRequired && !inviteCodeMatches(body.inviteCode)) {
+            clientFailures.hit(ipKey);
+            return { kind: "error" as const, status: 403, error: "Invalid invite code" };
+          }
 
-        const existing = await db
-          .selectFrom("user")
-          .select("id")
-          .where("email", "=", email)
-          .executeTakeFirst();
-        if (existing) {
-          res.status(409).json({ error: "Email already in use" });
-          return;
-        }
+          const existing = await db
+            .selectFrom("user")
+            .select("id")
+            .where("email", "=", email)
+            .executeTakeFirst();
+          if (existing) {
+            return { kind: "error" as const, status: 409, error: "Email already in use" };
+          }
 
-        const headers = fromNodeHeaders(req.headers);
-        if (typeof body.inviteCode === "string" && body.inviteCode) {
-          headers.set("x-invite-code", body.inviteCode);
-        }
+          const headers = fromNodeHeaders(req.headers);
+          if (typeof body.inviteCode === "string" && body.inviteCode) {
+            headers.set("x-invite-code", body.inviteCode);
+          }
 
-        const { response, headers: authHeaders } = await auth.api.signUpEmail({
-          body: {
-            email,
-            password,
-            name: email.split("@")[0] || "user",
-          },
-          headers,
-          returnHeaders: true,
+          const { response, headers: authHeaders } = await auth.api.signUpEmail({
+            body: {
+              email,
+              password,
+              name: email.split("@")[0] || "user",
+            },
+            headers,
+            returnHeaders: true,
+          });
+
+          // Double-check against cross-instance race on first-user registration.
+          const totalRow = await db
+            .selectFrom("user")
+            .select(db.fn.countAll<number>().as("c"))
+            .executeTakeFirst();
+          const totalUsers = Number(totalRow?.c ?? 0);
+          if (totalUsers > 1 && !inviteCodeMatches(body.inviteCode)) {
+            const firstUser = await db
+              .selectFrom("user")
+              .select("id")
+              .orderBy("createdAt", "asc")
+              .executeTakeFirst();
+            if (firstUser && firstUser.id !== response.user.id) {
+              await db.deleteFrom("user").where("id", "=", response.user.id).execute();
+              const expectedInvite = process.env.INVITE_CODE?.trim() || "";
+              return {
+                kind: "error" as const,
+                status: 403,
+                error: expectedInvite ? "Invalid invite code" : "Registration is closed",
+              };
+            }
+          }
+
+          return { kind: "ok" as const, response, authHeaders };
         });
 
-        forwardAuthCookies(authHeaders, res);
+        if (result.kind === "error") {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+
+        forwardAuthCookies(result.authHeaders, res);
         res.status(201).json({
-          token: response.token,
           user: {
-            id: response.user.id,
-            email: response.user.email,
-            createdAt: response.user.createdAt,
+            id: result.response.user.id,
+            email: result.response.user.email,
+            createdAt: result.response.user.createdAt,
           },
         });
         return;

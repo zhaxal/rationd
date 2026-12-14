@@ -5,7 +5,7 @@ import { getAuthUser } from "@/lib/get-user";
 import { dayBoundsInTz, isValidCalendarDate, localDateInTz } from "@/lib/time";
 import { fromKg, isWeightUnit, type WeightUnit } from "@/lib/units";
 import { generateObsidianExport } from "@/lib/workout-parser";
-import { loadSerializedWorkout } from "@/lib/workout-stats";
+import { loadSerializedWorkoutsBatch } from "@/lib/workout-stats";
 
 export default async function handler(
   req: NextApiRequest,
@@ -17,39 +17,41 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
-  const format = req.query.format === "json" ? "json" : "markdown";
-  const startDate = typeof req.query.startDate === "string" ? req.query.startDate : null;
-  const endDate = typeof req.query.endDate === "string" ? req.query.endDate : null;
-  const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
+  try {
+    const format = req.query.format === "json" ? "json" : "markdown";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate : null;
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate : null;
+    const displayUnit: WeightUnit = isWeightUnit(user.weight_unit) ? user.weight_unit : "kg";
 
-  if ((startDate && !isValidCalendarDate(startDate)) || (endDate && !isValidCalendarDate(endDate))) {
-    res.status(422).json({ error: "startDate and endDate must be valid YYYY-MM-DD calendar dates" });
-    return;
-  }
-  if (startDate && endDate && startDate > endDate) {
-    res.status(422).json({ error: "startDate must not be after endDate" });
-    return;
-  }
+    if ((startDate && !isValidCalendarDate(startDate)) || (endDate && !isValidCalendarDate(endDate))) {
+      res.status(422).json({ error: "startDate and endDate must be valid YYYY-MM-DD calendar dates" });
+      return;
+    }
+    if (startDate && endDate && startDate > endDate) {
+      res.status(422).json({ error: "startDate must not be after endDate" });
+      return;
+    }
 
-  let q = db
-    .selectFrom("workout")
-    .select("id")
-    .where("user_id", "=", user.id)
-    .orderBy("date", "desc");
+    let q = db
+      .selectFrom("workout")
+      .select("id")
+      .where("user_id", "=", user.id)
+      .orderBy("date", "desc");
 
-  if (startDate) q = q.where("date", ">=", dayBoundsInTz(startDate, user.timezone).start.toISOString());
-  if (endDate) q = q.where("date", "<", dayBoundsInTz(endDate, user.timezone).end.toISOString());
+    if (startDate) q = q.where("date", ">=", dayBoundsInTz(startDate, user.timezone).start.toISOString());
+    if (endDate) q = q.where("date", "<", dayBoundsInTz(endDate, user.timezone).end.toISOString());
 
-  const rows = await q.execute();
-  const workouts = (await Promise.all(rows.map((r) => loadSerializedWorkout(db, r.id)))).filter(
-    (w): w is NonNullable<typeof w> => w !== null,
-  );
+    const rows = await q.execute();
+    const workouts = await loadSerializedWorkoutsBatch(
+      db,
+      rows.map((r) => r.id),
+    );
 
   const stamp = new Date().toISOString().slice(0, 10);
 
@@ -96,4 +98,8 @@ export default async function handler(
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="workouts-export-${stamp}.json"`);
   res.status(200).send(JSON.stringify({ exportedAt: new Date().toISOString(), workouts: structured }, null, 2));
+  } catch (err) {
+    console.error("Error in workouts/export GET handler:", err);
+    res.status(500).json({ error: "Internal Server Error" });
+  }
 }

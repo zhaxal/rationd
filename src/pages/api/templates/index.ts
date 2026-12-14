@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { generateId, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateId, getAuthUser } from "@/lib/get-user";
 import { isMealType, isQuantityUnit, parseStrictNumber } from "@/lib/units";
 
 export default async function handler(
@@ -8,7 +8,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -16,7 +17,8 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const rows = await db
+      try {
+        const rows = await db
         .selectFrom("meal_template")
         .selectAll()
         .where("user_id", "=", user.id)
@@ -39,7 +41,11 @@ export default async function handler(
         };
       });
 
-      res.status(200).json({ templates });
+        res.status(200).json({ templates });
+      } catch (error) {
+        console.error("Error in templates GET handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+      }
       return;
     }
 
@@ -103,21 +109,42 @@ export default async function handler(
             quantityUnit = it.quantityUnit;
           }
 
-          const optN = (v: unknown) => {
-            if (v === undefined || v === null) return 0;
+          const readOpt = (v: unknown, label: string): number | null => {
+            if (v === undefined || v === null || v === "") return 0;
             const n = parseStrictNumber(v);
-            return n !== null && n >= 0 ? n : 0;
+            if (n === null || n < 0 || n > 1_000_000) {
+              res.status(422).json({ error: `Invalid ${label} in item` });
+              return null;
+            }
+            return n;
           };
+
+          if (cal > 100_000) {
+            res.status(422).json({ error: "Item calories exceeds limit" });
+            return;
+          }
+          const protein = readOpt(it.protein, "protein");
+          if (protein === null) return;
+          const carbs = readOpt(it.carbs, "carbs");
+          if (carbs === null) return;
+          const fat = readOpt(it.fat, "fat");
+          if (fat === null) return;
+          const fiber = readOpt(it.fiber, "fiber");
+          if (fiber === null) return;
+          const sugar = readOpt(it.sugar, "sugar");
+          if (sugar === null) return;
+          const sodium = readOpt(it.sodium, "sodium");
+          if (sodium === null) return;
 
           cleanItems.push({
             name: itemName,
             calories: cal,
-            protein: optN(it.protein),
-            carbs: optN(it.carbs),
-            fat: optN(it.fat),
-            fiber: optN(it.fiber),
-            sugar: optN(it.sugar),
-            sodium: optN(it.sodium),
+            protein,
+            carbs,
+            fat,
+            fiber,
+            sugar,
+            sodium,
             mealType: it.mealType,
             ...(productId ? { productId } : {}),
             ...(quantity !== undefined ? { quantity } : {}),

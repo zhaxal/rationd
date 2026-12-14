@@ -46,6 +46,7 @@ export default function WorkoutNoteEditor({
   textareaRef,
 }: WorkoutNoteEditorProps) {
   const highlightRef = useRef<HTMLPreElement | null>(null);
+  const composingRef = useRef(false);
 
   const lines = useMemo(
     () => highlightWorkoutNote(value, weightUnit),
@@ -98,7 +99,18 @@ export default function WorkoutNoteEditor({
         rows={rows}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        onKeyDown={onKeyDown}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          onChange(e.currentTarget.value);
+          syncMetricsAndScroll();
+        }}
+        onKeyDown={(e) => {
+          if (composingRef.current || e.nativeEvent.isComposing) return;
+          onKeyDown?.(e);
+        }}
         onScroll={syncMetricsAndScroll}
         onSelect={syncMetricsAndScroll}
         onKeyUp={syncMetricsAndScroll}

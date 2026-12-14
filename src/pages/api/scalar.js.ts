@@ -4,6 +4,12 @@ import type { NextApiRequest, NextApiResponse } from "next";
 
 let cachedBundle: string | null = null;
 
+export const config = {
+  api: {
+    responseLimit: false,
+  },
+};
+
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,

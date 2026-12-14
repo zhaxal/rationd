@@ -1,10 +1,15 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 import { isValidCalendarDate, todayInTz } from "@/lib/time";
 import { isWeightUnit, type WeightUnit } from "@/lib/units";
 import { parseMultiWorkoutMarkdown, parseWorkoutNote } from "@/lib/workout-parser";
-import { upsertWorkoutForDay, WorkoutValidationError } from "@/lib/workout-stats";
+import {
+  MAX_EXERCISES_PER_WORKOUT,
+  MAX_SETS_PER_EXERCISE,
+  upsertWorkoutForDay,
+  WorkoutValidationError,
+} from "@/lib/workout-stats";
 
 export default async function handler(
   req: NextApiRequest,
@@ -16,7 +21,9 @@ export default async function handler(
     return;
   }
 
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -85,7 +92,22 @@ export default async function handler(
     }
 
     const parsedPreviews = itemsToImport.map((item) => {
+      if (item.rawNote.length > 50_000) {
+        throw new WorkoutValidationError(`Workout note for ${item.date} exceeds 50,000 characters`);
+      }
       const parsed = parseWorkoutNote(item.rawNote, userUnit);
+      if (parsed.exercises.length > MAX_EXERCISES_PER_WORKOUT) {
+        throw new WorkoutValidationError(
+          `Workout on ${item.date} exceeds maximum of ${MAX_EXERCISES_PER_WORKOUT} exercises`,
+        );
+      }
+      for (const ex of parsed.exercises) {
+        if (ex.sets.length > MAX_SETS_PER_EXERCISE) {
+          throw new WorkoutValidationError(
+            `Exercise "${ex.name}" on ${item.date} exceeds maximum of ${MAX_SETS_PER_EXERCISE} sets`,
+          );
+        }
+      }
       const totalSets = parsed.exercises.reduce((acc, e) => acc + e.sets.length, 0);
       return {
         date: item.date,

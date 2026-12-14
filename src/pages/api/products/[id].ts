@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { db } from "@/database";
-import { getAuthUser } from "@/lib/get-user";
+import { db, isUniqueConstraintError } from "@/database";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 import {
   ProductServiceError,
   serializeProduct,
@@ -19,21 +19,29 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
   const id = typeof req.query.id === "string" ? req.query.id : "";
-  const existing = id
-    ? await db
-        .selectFrom("product")
-        .selectAll()
-        .where("id", "=", id)
-        .where("user_id", "=", user.id)
-        .executeTakeFirst()
-    : undefined;
+  let existing;
+  try {
+    existing = id
+      ? await db
+          .selectFrom("product")
+          .selectAll()
+          .where("id", "=", id)
+          .where("user_id", "=", user.id)
+          .executeTakeFirst()
+      : undefined;
+  } catch (err) {
+    console.error("Error in products/[id] lookup:", err);
+    res.status(500).json({ error: "Internal Server Error" });
+    return;
+  }
 
   if (!existing) {
     res.status(404).json({ error: "Not found" });
@@ -178,8 +186,7 @@ export default async function handler(
           res.status(err.status).json({ error: err.message });
           return;
         }
-        const code = (err as { code?: string })?.code || "";
-        if (code.startsWith("SQLITE_CONSTRAINT")) {
+        if (isUniqueConstraintError(err)) {
           res.status(409).json({ error: "A product with that barcode already exists" });
           return;
         }
@@ -190,12 +197,25 @@ export default async function handler(
     }
 
     case "DELETE": {
-      await db
-        .deleteFrom("product")
-        .where("id", "=", existing.id)
-        .where("user_id", "=", user.id)
-        .execute();
-      res.status(200).json({ ok: true });
+      try {
+        await db.transaction().execute(async (trx) => {
+          await trx
+            .updateTable("food_entry")
+            .set({ product_id: null })
+            .where("user_id", "=", user.id)
+            .where("product_id", "=", existing.id)
+            .execute();
+          await trx
+            .deleteFrom("product")
+            .where("id", "=", existing.id)
+            .where("user_id", "=", user.id)
+            .execute();
+        });
+        res.status(200).json({ ok: true });
+      } catch (err) {
+        console.error("Error in products DELETE handler:", err);
+        res.status(500).json({ error: "Internal Server Error" });
+      }
       return;
     }
 

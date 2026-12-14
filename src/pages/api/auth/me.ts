@@ -9,20 +9,26 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const user = await getAuthUser(req);
-      if (!user) {
-        res.status(401).json({ error: "Unauthorized" });
+      try {
+        const user = await getAuthUser(req, res);
+        if (!user) {
+          res.status(401).json({ error: "Unauthorized" });
+          return;
+        }
+        res.status(200).json({
+          user: {
+            id: user.id,
+            email: user.email,
+            timezone: user.timezone,
+            weightUnit: user.weight_unit,
+          },
+        });
+        return;
+      } catch (error) {
+        console.error("Error in auth/me handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
         return;
       }
-      res.status(200).json({
-        user: {
-          id: user.id,
-          email: user.email,
-          timezone: user.timezone,
-          weightUnit: user.weight_unit,
-        },
-      });
-      return;
     }
 
     default:

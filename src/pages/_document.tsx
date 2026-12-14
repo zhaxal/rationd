@@ -3,11 +3,24 @@ import { Html, Head, Main, NextScript } from "next/document";
 const THEME_INIT = `
 (function() {
   try {
+    var apply = function(dark) {
+      document.documentElement.classList.toggle('dark', dark);
+      var m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute('content', dark ? '#090c11' : '#eceef1');
+    };
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
     var stored = localStorage.getItem('theme');
-    var dark = stored === 'dark' || (!stored && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    document.documentElement.classList.toggle('dark', dark);
-    var m = document.querySelector('meta[name="theme-color"]');
-    if (m) m.setAttribute('content', dark ? '#090c11' : '#eceef1');
+    var dark = stored === 'dark' || (stored !== 'light' && mq.matches);
+    apply(dark);
+    if (mq && typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', function(e) {
+        try {
+          if (!localStorage.getItem('theme')) {
+            apply(e.matches);
+          }
+        } catch (err) {}
+      });
+    }
   } catch (e) {}
 })();
 `;

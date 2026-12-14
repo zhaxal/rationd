@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import type { Selectable } from "kysely";
 import { db } from "@/database";
-import { generateId, getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, generateId, getAuthUser } from "@/lib/get-user";
 import { isMealType, parseStrictNumber, type MealType } from "@/lib/units";
 import type { Favorite } from "@/types/db";
 
@@ -27,7 +27,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -35,7 +36,8 @@ export default async function handler(
 
   switch (method) {
     case "GET": {
-      const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      try {
+        const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
       const [favorites, recentEntries] = await Promise.all([
         db
           .selectFrom("favorite")
@@ -108,10 +110,14 @@ export default async function handler(
           byMeal: a.byMeal,
         }));
 
-      res.status(200).json({
-        favorites: favorites.map(serializeFavorite),
-        recent,
-      });
+        res.status(200).json({
+          favorites: favorites.map(serializeFavorite),
+          recent,
+        });
+      } catch (error) {
+        console.error("Error in favorites GET handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+      }
       return;
     }
 
@@ -142,11 +148,28 @@ export default async function handler(
           mealType = b.mealType;
         }
 
-        const optNum = (v: unknown) => {
-          if (v === undefined || v === null) return 0;
+        const readOpt = (v: unknown, label: string): number | null => {
+          if (v === undefined || v === null || v === "") return 0;
           const n = parseStrictNumber(v);
-          return n !== null && n >= 0 ? n : 0;
+          if (n === null || n < 0 || n > 1_000_000) {
+            res.status(422).json({ error: `Invalid ${label}` });
+            return null;
+          }
+          return n;
         };
+
+        const protein = readOpt(b.protein, "protein");
+        if (protein === null) return;
+        const carbs = readOpt(b.carbs, "carbs");
+        if (carbs === null) return;
+        const fat = readOpt(b.fat, "fat");
+        if (fat === null) return;
+        const fiber = readOpt(b.fiber, "fiber");
+        if (fiber === null) return;
+        const sugar = readOpt(b.sugar, "sugar");
+        if (sugar === null) return;
+        const sodium = readOpt(b.sodium, "sodium");
+        if (sodium === null) return;
 
         const created = await db
           .insertInto("favorite")
@@ -155,12 +178,12 @@ export default async function handler(
             user_id: user.id,
             name,
             calories: cal,
-            protein: optNum(b.protein),
-            carbs: optNum(b.carbs),
-            fat: optNum(b.fat),
-            fiber: optNum(b.fiber),
-            sugar: optNum(b.sugar),
-            sodium: optNum(b.sodium),
+            protein,
+            carbs,
+            fat,
+            fiber,
+            sugar,
+            sodium,
             meal_type: mealType,
             created_at: new Date().toISOString(),
           })

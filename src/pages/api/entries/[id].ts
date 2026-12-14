@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
-import { getAuthUser } from "@/lib/get-user";
+import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 import { isMealType, isQuantityUnit, parseStrictNumber } from "@/lib/units";
 import { serializeFoodEntry } from "./index";
 
@@ -9,7 +9,8 @@ export default async function handler(
   res: NextApiResponse,
 ) {
   const { method } = req;
-  const user = await getAuthUser(req);
+  if (!checkSameOriginCsrf(req, res)) return;
+  const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -21,12 +22,19 @@ export default async function handler(
     return;
   }
 
-  const existing = await db
-    .selectFrom("food_entry")
-    .selectAll()
-    .where("id", "=", id)
-    .where("user_id", "=", user.id)
-    .executeTakeFirst();
+  let existing;
+  try {
+    existing = await db
+      .selectFrom("food_entry")
+      .selectAll()
+      .where("id", "=", id)
+      .where("user_id", "=", user.id)
+      .executeTakeFirst();
+  } catch (error) {
+    console.error("Error in entries/[id] lookup:", error);
+    res.status(500).json({ error: "Internal Server Error" });
+    return;
+  }
 
   if (!existing) {
     res.status(404).json({ error: "Not found" });
@@ -111,6 +119,14 @@ export default async function handler(
           update.consumed_at = new Date(b.consumedAt).toISOString();
         }
 
+        const effectiveQuantity = update.quantity !== undefined ? update.quantity : existing.quantity;
+        const effectiveUnit =
+          update.quantity_unit !== undefined ? update.quantity_unit : existing.quantity_unit;
+        if (effectiveQuantity !== null && !effectiveUnit) {
+          res.status(422).json({ error: "quantityUnit is required when quantity is set" });
+          return;
+        }
+
         if (Object.keys(update).length === 0) {
           res.status(422).json({ error: "No fields provided" });
           return;
@@ -134,12 +150,17 @@ export default async function handler(
     }
 
     case "DELETE": {
-      await db
-        .deleteFrom("food_entry")
-        .where("id", "=", existing.id)
-        .where("user_id", "=", user.id)
-        .execute();
-      res.status(200).json({ ok: true });
+      try {
+        await db
+          .deleteFrom("food_entry")
+          .where("id", "=", existing.id)
+          .where("user_id", "=", user.id)
+          .execute();
+        res.status(200).json({ ok: true });
+      } catch (error) {
+        console.error("Error in entries DELETE handler:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+      }
       return;
     }
 

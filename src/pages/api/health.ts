@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { db } from "@/database";
+import { resolveAuthSecret } from "@/lib/auth";
 
 export default async function handler(
   req: NextApiRequest,
@@ -13,6 +14,7 @@ export default async function handler(
 
   res.setHeader("Cache-Control", "no-store");
   try {
+    resolveAuthSecret();
     await db.selectFrom("user").select("id").limit(1).executeTakeFirst();
     res.status(200).json({ ok: true });
   } catch {
