@@ -8,12 +8,15 @@ import {
   type PushSubscriptionInput,
 } from "@/lib/web-push";
 
-export type PushDeliveryMode = "qstash" | "local" | "external";
+export type PushDeliveryMode = "aws" | "qstash" | "local" | "external";
 
 const localTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let localRecoveryStarted = false;
 
 export function getDeliveryMode(): PushDeliveryMode {
+  if (process.env.PUSH_SCHEDULER_URL?.trim() && process.env.PUSH_DISPATCH_SECRET?.trim()) {
+    return "aws";
+  }
   if (process.env.QSTASH_TOKEN?.trim() && process.env.PUSH_DISPATCH_SECRET?.trim()) {
     return "qstash";
   }
@@ -137,6 +140,31 @@ async function cancelQstashDispatch(messageId: string): Promise<void> {
     });
   } catch {
     // Best-effort cancellation; DB status claim still prevents duplicate push
+  }
+}
+
+async function callAwsScheduler(body: {
+  action: "schedule" | "cancel";
+  userId: string;
+  timerId?: string;
+  fireAt?: string;
+}): Promise<void> {
+  const url = process.env.PUSH_SCHEDULER_URL?.trim();
+  const secret = process.env.PUSH_DISPATCH_SECRET?.trim();
+  if (!url || !secret) return;
+
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    // Non-fatal; DB schedule row still exists for reconciliation
   }
 }
 
@@ -265,7 +293,14 @@ export async function scheduleRestTimerPush(
 
   armLocalTimer(userId, params.timerId, params.fireAt.getTime());
 
-  if (deliveryMode === "qstash" && params.publicOrigin) {
+  if (deliveryMode === "aws") {
+    await callAwsScheduler({
+      action: "schedule",
+      userId,
+      timerId: params.timerId,
+      fireAt: fireAtIso,
+    });
+  } else if (deliveryMode === "qstash" && params.publicOrigin) {
     const delaySec = Math.ceil((params.fireAt.getTime() - Date.now()) / 1000);
     const jobId = await scheduleQstashDispatch(
       params.publicOrigin,
@@ -307,6 +342,9 @@ export async function cancelRestTimerPush(userId: string): Promise<void> {
 
   if (prior.external_job_id) {
     void cancelQstashDispatch(prior.external_job_id);
+  }
+  if (getDeliveryMode() === "aws") {
+    void callAwsScheduler({ action: "cancel", userId });
   }
 }
 

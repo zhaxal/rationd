@@ -61,6 +61,7 @@ describe("Web Push VAPID crypto & lock-screen rest timers", () => {
     VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY,
     VAPID_SUBJECT: process.env.VAPID_SUBJECT,
     PUSH_DISPATCH_SECRET: process.env.PUSH_DISPATCH_SECRET,
+    PUSH_SCHEDULER_URL: process.env.PUSH_SCHEDULER_URL,
   };
 
   beforeEach(async () => {
@@ -70,6 +71,7 @@ describe("Web Push VAPID crypto & lock-screen rest timers", () => {
     process.env.VAPID_PRIVATE_KEY = vapid.privateKey;
     process.env.VAPID_SUBJECT = "mailto:test@rationd.app";
     process.env.PUSH_DISPATCH_SECRET = "test-dispatch-secret-0123456789";
+    delete process.env.PUSH_SCHEDULER_URL;
 
     const u = await createTestUser("push@example.com", "password123");
     userId = u.id;
@@ -85,6 +87,8 @@ describe("Web Push VAPID crypto & lock-screen rest timers", () => {
     else process.env.VAPID_SUBJECT = origEnv.VAPID_SUBJECT;
     if (origEnv.PUSH_DISPATCH_SECRET === undefined) delete process.env.PUSH_DISPATCH_SECRET;
     else process.env.PUSH_DISPATCH_SECRET = origEnv.PUSH_DISPATCH_SECRET;
+    if (origEnv.PUSH_SCHEDULER_URL === undefined) delete process.env.PUSH_SCHEDULER_URL;
+    else process.env.PUSH_SCHEDULER_URL = origEnv.PUSH_SCHEDULER_URL;
   });
 
   it("generates P-256 VAPID keys, signs verifiable ES256 JWTs, and round-trips RFC 8291 encryption", () => {
@@ -336,6 +340,76 @@ describe("Web Push VAPID crypto & lock-screen rest timers", () => {
         .where("user_id", "=", userId)
         .execute();
       assert.equal(remainingSubs.length, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("schedules and cancels via PUSH_SCHEDULER_URL when AWS delivery mode is configured", async () => {
+    const uaEcdh = crypto.createECDH("prime256v1");
+    uaEcdh.generateKeys();
+    await invokeHandler(pushSubscribeHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: {
+        endpoint: "https://fcm.googleapis.com/fcm/send/aws-sched-1",
+        keys: {
+          p256dh: uaEcdh.getPublicKey().toString("base64url"),
+          auth: crypto.randomBytes(16).toString("base64url"),
+        },
+      },
+    });
+
+    process.env.PUSH_SCHEDULER_URL = "https://abc123.lambda-url.ap-southeast-2.on.aws/";
+
+    const cfgRes = await invokeHandler(pushConfigHandler, {
+      method: "GET",
+      headers: { cookie },
+    });
+    assert.equal(cfgRes.statusCode, 200);
+    assert.equal(cfgRes.json<{ deliveryMode: string }>().deliveryMode, "aws");
+
+    const calls: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      calls.push({ url, auth: headers.get("authorization"), body: parsed });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const fireAt = new Date(Date.now() + 90_000).toISOString();
+      const schedRes = await invokeHandler(pushTimerHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: { timerId: "aws_timer_1", fireAt, totalSeconds: 90 },
+      });
+      assert.equal(schedRes.statusCode, 200);
+      assert.deepEqual(
+        schedRes.json<{ scheduled: boolean; deliveryMode: string }>(),
+        { ok: true, scheduled: true, deliveryMode: "aws", timerId: "aws_timer_1", fireAt },
+      );
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].url, "https://abc123.lambda-url.ap-southeast-2.on.aws/");
+      assert.equal(calls[0].auth, "Bearer test-dispatch-secret-0123456789");
+      assert.deepEqual(calls[0].body, {
+        action: "schedule",
+        userId,
+        timerId: "aws_timer_1",
+        fireAt,
+      });
+
+      const cancelRes = await invokeHandler(pushTimerHandler, {
+        method: "DELETE",
+        headers: { cookie },
+      });
+      assert.equal(cancelRes.statusCode, 200);
+      // Allow fire-and-forget microtask to invoke fetch
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[1].body, { action: "cancel", userId });
     } finally {
       globalThis.fetch = originalFetch;
     }

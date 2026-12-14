@@ -19,7 +19,7 @@ create table public.ai_chat_run (
   id text primary key not null,
   user_id text not null references public."user"(id) on delete cascade,
   status text not null default 'running',
-  current_date text,
+  "current_date" text,
   request_messages_json text not null,
   response_message_json text,
   mutated_scopes_json text not null default '[]',

@@ -525,7 +525,7 @@ export const api = {
     request<{
       ok: boolean;
       scheduled: boolean;
-      deliveryMode: "qstash" | "local" | "external";
+      deliveryMode: "aws" | "qstash" | "local" | "external";
       timerId: string;
       fireAt: string;
     }>("/api/push/timer", {
@@ -544,7 +544,7 @@ export interface PushConfigResponse {
   publicKey: string | null;
   subscribed: boolean;
   subscriptionCount: number;
-  deliveryMode: "qstash" | "local" | "external";
+  deliveryMode: "aws" | "qstash" | "local" | "external";
 }
 
 export type { AiMutatedFlags, AiProvider } from "./ai-models";

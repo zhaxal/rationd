@@ -161,7 +161,7 @@ export default function PushAlertsCard() {
             : blocked
               ? "Notifications are blocked for this site. Re-enable permission in browser or iOS Settings, then reload."
               : subscribed
-                ? `Lock-screen push notifications active (${config?.deliveryMode === "local" ? "self-hosted timer" : config?.deliveryMode === "qstash" ? "QStash scheduler" : "external dispatcher"}) + Screen Wake Lock while resting.`
+                ? `Lock-screen push notifications active (${config?.deliveryMode === "aws" ? "AWS EventBridge Scheduler" : config?.deliveryMode === "local" ? "self-hosted timer" : config?.deliveryMode === "qstash" ? "QStash scheduler" : "external dispatcher"}) + Screen Wake Lock while resting.`
                 : "Get a lock-screen chime when a workout rest timer ends, even if you leave the app or lock your phone."}
       </p>
 

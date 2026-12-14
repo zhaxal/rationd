@@ -1098,7 +1098,7 @@ export function buildOpenApiDocument(baseUrl?: string) {
                 publicKey: { type: ["string", "null"] },
                 subscribed: { type: "boolean" },
                 subscriptionCount: { type: "integer" },
-                deliveryMode: { type: "string", enum: ["qstash", "local", "external"] },
+                deliveryMode: { type: "string", enum: ["aws", "qstash", "local", "external"] },
               },
             }),
             "401": unauthorizedResp,
@@ -1194,7 +1194,7 @@ export function buildOpenApiDocument(baseUrl?: string) {
               properties: {
                 ok: { type: "boolean" },
                 scheduled: { type: "boolean" },
-                deliveryMode: { type: "string", enum: ["qstash", "local", "external"] },
+                deliveryMode: { type: "string", enum: ["aws", "qstash", "local", "external"] },
                 timerId: { type: "string" },
                 fireAt: { type: "string", format: "date-time" },
               },
