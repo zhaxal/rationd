@@ -2,8 +2,6 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Timer, X, Plus } from "lucide-react";
-import { api } from "@/lib/api-client";
-import { isPushAlertsEnabledHint } from "@/lib/push-client";
 
 interface RestTimerProps {
   onTimerEnd?: () => void;
@@ -120,13 +118,12 @@ function chimeHasSlipped(): boolean {
 }
 
 interface TimerSnapshot {
-  timerId: string | null;
   target: number | null;
   total: number | null;
   remaining: number;
 }
 
-const IDLE: TimerSnapshot = { timerId: null, target: null, total: null, remaining: 0 };
+const IDLE: TimerSnapshot = { target: null, total: null, remaining: 0 };
 
 let timer: TimerSnapshot = IDLE;
 let hydratedKey = "";
@@ -137,13 +134,6 @@ let wakeLockPending = false;
 const listeners = new Set<() => void>();
 const endHandlers = new Set<{ current?: () => void }>();
 const globalEndCallbacks = new Set<() => void>();
-
-function makeTimerId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `t-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 async function acquireWakeLock(): Promise<void> {
   if (
@@ -183,22 +173,6 @@ function releaseWakeLock(): void {
   }
 }
 
-function syncPushTimerSchedule(timerId: string, target: number, totalSeconds: number): void {
-  if (!isPushAlertsEnabledHint()) return;
-  void api
-    .scheduleRestTimerPush({
-      timerId,
-      fireAt: new Date(target).toISOString(),
-      totalSeconds: Math.max(5, Math.min(7200, Math.round(totalSeconds))),
-    })
-    .catch(() => {});
-}
-
-function cancelPushTimerSchedule(keepalive = false): void {
-  if (!isPushAlertsEnabledHint()) return;
-  void api.cancelRestTimerPush({ keepalive }).catch(() => {});
-}
-
 export function subscribeRestTimerEnd(cb: () => void): () => void {
   hydrate();
   globalEndCallbacks.add(cb);
@@ -223,7 +197,6 @@ export function clearRestTimerStorage(userId?: string): void {
   unwatch();
   releaseWakeLock();
   cancelScheduledChime();
-  cancelPushTimerSchedule(true);
   chimeQueued = false;
   timer = IDLE;
   if (typeof localStorage !== "undefined") {
@@ -253,7 +226,7 @@ function setTimer(next: TimerSnapshot) {
     if (next.target !== null && next.total !== null) {
       localStorage.setItem(
         storageKey(),
-        JSON.stringify({ timerId: next.timerId, target: next.target, total: next.total }),
+        JSON.stringify({ target: next.target, total: next.total }),
       );
     } else {
       localStorage.removeItem(storageKey());
@@ -303,32 +276,27 @@ function watch(target: number) {
 }
 
 function startTimer(seconds: number) {
-  const timerId = makeTimerId();
   const target = Date.now() + seconds * 1000;
   chimeQueued = scheduleChime(target);
-  setTimer({ timerId, target, total: seconds, remaining: seconds });
+  setTimer({ target, total: seconds, remaining: seconds });
   watch(target);
   void acquireWakeLock();
-  syncPushTimerSchedule(timerId, target, seconds);
 }
 
 function addSeconds(sec: number) {
   if (timer.target === null) return;
-  const timerId = timer.timerId || makeTimerId();
   const target = timer.target + sec * 1000;
   const total = (timer.total ?? 0) + sec;
   chimeQueued = scheduleChime(target);
-  setTimer({ timerId, target, total, remaining: secondsLeft(target) });
+  setTimer({ target, total, remaining: secondsLeft(target) });
   watch(target);
   void acquireWakeLock();
-  syncPushTimerSchedule(timerId, target, total);
 }
 
 function dismissTimer() {
   unwatch();
   releaseWakeLock();
   cancelScheduledChime();
-  cancelPushTimerSchedule(true);
   chimeQueued = false;
   setTimer(IDLE);
 }
@@ -346,12 +314,11 @@ function finishTimer() {
   if (timer.target === null) return;
   unwatch();
   releaseWakeLock();
-  cancelPushTimerSchedule(true);
 
   if (!chimeQueued || chimeHasSlipped()) scheduleChime(Date.now());
   chimeQueued = false;
 
-  setTimer({ timerId: null, target: null, total: timer.total, remaining: 0 });
+  setTimer({ target: null, total: timer.total, remaining: 0 });
 
   try {
     navigator.vibrate?.([150, 80, 150]);
@@ -379,9 +346,8 @@ function hydrate() {
   try {
     const stored = localStorage.getItem(key);
     if (!stored) return;
-    const parsed = JSON.parse(stored) as { timerId?: unknown; target?: unknown; total?: unknown };
+    const parsed = JSON.parse(stored) as { target?: unknown; total?: unknown };
     const { target, total } = parsed;
-    const timerId = typeof parsed.timerId === "string" && parsed.timerId ? parsed.timerId : makeTimerId();
     if (typeof target !== "number" || typeof total !== "number") {
       localStorage.removeItem(key);
       return;
@@ -390,13 +356,12 @@ function hydrate() {
     const left = secondsLeft(target);
     if (left > 0) {
       chimeQueued = false;
-      setTimer({ timerId, target, total, remaining: left });
+      setTimer({ target, total, remaining: left });
       watch(target);
       void acquireWakeLock();
     } else {
       // Completed while the PWA was killed or backgrounded
-      cancelPushTimerSchedule(true);
-      setTimer({ timerId: null, target: null, total, remaining: 0 });
+      setTimer({ target: null, total, remaining: 0 });
       scheduleChime(Date.now());
       try {
         navigator.vibrate?.([150, 80, 150]);

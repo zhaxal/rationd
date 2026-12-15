@@ -14,7 +14,6 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:migrate-prisma": "tsx scripts/migrate-from-prisma.ts",
     "test": "node scripts/test.mjs",
-    "vapid:generate": "node scripts/generate-vapid.mjs",
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {

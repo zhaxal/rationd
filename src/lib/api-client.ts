@@ -505,47 +505,7 @@ export const api = {
     request<{ ok: boolean; status: string }>(`/api/ai/runs/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-
-  getPushConfig: () => request<PushConfigResponse>("/api/push/config"),
-  subscribePush: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }) =>
-    request<{ ok: boolean; id: string }>("/api/push/subscribe", {
-      method: "POST",
-      body: JSON.stringify(sub),
-    }),
-  unsubscribePush: (endpoint?: string) =>
-    request<{ ok: boolean; deletedCount: number; remainingCount: number }>("/api/push/subscribe", {
-      method: "DELETE",
-      body: endpoint ? JSON.stringify({ endpoint }) : undefined,
-    }),
-  sendTestPush: () =>
-    request<{ ok: boolean; delivered: number; failed: number; pruned: number }>("/api/push/test", {
-      method: "POST",
-    }),
-  scheduleRestTimerPush: (data: { timerId: string; fireAt: string; totalSeconds: number }) =>
-    request<{
-      ok: boolean;
-      scheduled: boolean;
-      deliveryMode: "aws" | "qstash" | "local" | "external";
-      timerId: string;
-      fireAt: string;
-    }>("/api/push/timer", {
-      method: "POST",
-      body: JSON.stringify(data),
-    }),
-  cancelRestTimerPush: (opts?: { keepalive?: boolean }) =>
-    request<{ ok: boolean }>("/api/push/timer", {
-      method: "DELETE",
-      keepalive: opts?.keepalive,
-    }),
 };
-
-export interface PushConfigResponse {
-  configured: boolean;
-  publicKey: string | null;
-  subscribed: boolean;
-  subscriptionCount: number;
-  deliveryMode: "aws" | "qstash" | "local" | "external";
-}
 
 export type { AiMutatedFlags, AiProvider } from "./ai-models";
 

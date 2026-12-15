@@ -12,7 +12,6 @@ import PasswordCard from "@/components/PasswordCard";
 import { Header, Panel } from "@/components/Panel";
 import { AlertDialog } from "@/components/Dialog";
 import InstallPwaCard from "@/components/InstallPwaCard";
-import PushAlertsCard from "@/components/PushAlertsCard";
 import { useAnimatedDisclosure } from "@/lib/useAnimatedDisclosure";
 
 interface Props {
@@ -71,8 +70,6 @@ export default function SettingsTab({
       </div>
 
       <InstallPwaCard />
-
-      <PushAlertsCard />
 
       <GoalsCard
         goals={goals}

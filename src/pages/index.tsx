@@ -39,7 +39,6 @@ import { ToastProvider, useToast } from "@/components/Toast";
 import BottomNav, { type Tab } from "@/components/BottomNav";
 import { clearRestTimerStorage, setRestTimerUser, subscribeRestTimerEnd } from "@/components/RestTimer";
 import { hasPersistedActiveAiRun } from "@/lib/ai-media-store";
-import { setPushAlertsEnabledHint } from "@/lib/push-client";
 import AiChatTab, { clearAiChatHistory } from "@/components/AiChatTab";
 import FoodTab, { type Meal } from "@/components/FoodTab";
 import SettingsTab from "@/components/SettingsTab";
@@ -264,7 +263,6 @@ function Dashboard() {
     userIdRef.current = null;
     setUserId("");
     setRestTimerUser("");
-    setPushAlertsEnabledHint(false);
     clearRestTimerStorage();
     clearSnapshot();
     clearTray();
@@ -502,12 +500,6 @@ function Dashboard() {
         hasPersistedActiveAiRun(user.id)
           .then((hasRun) => {
             if (!cancelled && hasRun) setAiStickyMounted(true);
-          })
-          .catch(() => {});
-        api
-          .getPushConfig()
-          .then((cfg) => {
-            if (!cancelled) setPushAlertsEnabledHint(cfg.subscribed);
           })
           .catch(() => {});
       } catch (e) {

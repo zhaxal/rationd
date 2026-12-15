@@ -12,11 +12,6 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-1}
       DATABASE_URL: ${DATABASE_URL:-file:/app/data/diet.db}
       INVITE_CODE: ${INVITE_CODE:-}
-      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
-      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
-      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:noreply@rationd.app}
-      PUSH_DISPATCH_SECRET: ${PUSH_DISPATCH_SECRET:-}
-      QSTASH_TOKEN: ${QSTASH_TOKEN:-}
     volumes:
       - diet_data:/app/data
     networks:

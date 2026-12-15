@@ -1,4 +1,4 @@
-const VERSION = "v8";
+const VERSION = "v9";
 const SHELL = `diet-shell-${VERSION}`;
 const ASSETS = `diet-assets-${VERSION}`;
 
@@ -121,83 +121,4 @@ self.addEventListener("fetch", (event) => {
 
 self.addEventListener("message", (event) => {
   if (event.data === "SKIP_WAITING") self.skipWaiting();
-});
-
-self.addEventListener("push", (event) => {
-  let payload = {
-    title: "Rest complete",
-    body: "Time for your next set.",
-    tag: "rationd-rest-timer",
-    url: "/?tab=workout",
-  };
-
-  if (event.data) {
-    try {
-      const parsed = event.data.json();
-      if (parsed && typeof parsed === "object") {
-        payload = {
-          title: typeof parsed.title === "string" && parsed.title ? parsed.title : payload.title,
-          body: typeof parsed.body === "string" && parsed.body ? parsed.body : payload.body,
-          tag: typeof parsed.tag === "string" && parsed.tag ? parsed.tag : payload.tag,
-          url: typeof parsed.url === "string" && parsed.url ? parsed.url : payload.url,
-        };
-      }
-    } catch {
-      try {
-        const text = event.data.text();
-        if (text) payload.body = text;
-      } catch {
-        // Use defaults
-      }
-    }
-  }
-
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: "/icon-192.png",
-      badge: "/icon-192.png",
-      tag: payload.tag,
-      renotify: true,
-      vibrate: [150, 80, 150],
-      data: { url: payload.url },
-    }),
-  );
-});
-
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const rawUrl =
-    event.notification &&
-    event.notification.data &&
-    typeof event.notification.data.url === "string"
-      ? event.notification.data.url
-      : "/?tab=workout";
-
-  event.waitUntil(
-    (async () => {
-      const targetUrl = new URL(rawUrl, self.location.origin).href;
-      const list = await self.clients.matchAll({
-        type: "window",
-        includeUncontrolled: true,
-      });
-      for (const client of list) {
-        if (new URL(client.url).origin === self.location.origin) {
-          if ("navigate" in client && client.url !== targetUrl) {
-            try {
-              await client.navigate(targetUrl);
-            } catch {
-              // Navigate can reject on some browsers; still focus
-            }
-          }
-          if ("focus" in client) {
-            return client.focus();
-          }
-        }
-      }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
-      }
-    })(),
-  );
 });

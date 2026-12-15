@@ -167,27 +167,6 @@ export interface User {
   weight_unit: Generated<string>;
 }
 
-export interface PushSubscriptionRow {
-  auth: string;
-  created_at: string;
-  endpoint: string;
-  id: string;
-  p256dh: string;
-  updated_at: string;
-  user_agent: string | null;
-  user_id: string;
-}
-
-export interface RestTimerSchedule {
-  external_job_id: string | null;
-  fire_at: string;
-  status: Generated<string>;
-  timer_id: string;
-  total_seconds: number;
-  updated_at: string;
-  user_id: string;
-}
-
 export interface Verification {
   createdAt: string | null;
   expiresAt: string;
@@ -250,8 +229,6 @@ export interface DB {
   food_entry: FoodEntry;
   meal_template: MealTemplate;
   product: Product;
-  push_subscription: PushSubscriptionRow;
-  rest_timer_schedule: RestTimerSchedule;
   session: Session;
   user: User;
   verification: Verification;
