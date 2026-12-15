@@ -4,10 +4,12 @@ import { getMutatedFlagsForTools, type AiMutatedFlags } from "@/lib/ai-models";
 import { generateId } from "@/lib/get-user";
 
 export const ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1000;
+export const PERSISTED_ATTACHMENT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const RUN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_ATTACHMENT_BYTES = 2_500_000;
 export const MAX_RESOLVED_IMAGE_CHARS = 4_200_000;
-export const STALE_RUNNING_MS = 70_000;
+export const STALE_RUNNING_MS = 90_000;
+export const MAX_CHAT_HISTORY_MESSAGES = 50;
 
 export const ALLOWED_ATTACHMENT_MIME = new Set([
   "image/jpeg",
@@ -164,6 +166,62 @@ export async function deleteAttachment(userId: string, id: string): Promise<bool
     .where("user_id", "=", userId)
     .executeTakeFirst();
   return Number(res.numDeletedRows ?? 0) > 0;
+}
+
+export async function getAttachment(
+  userId: string,
+  id: string,
+): Promise<{
+  id: string;
+  mediaType: string;
+  filename: string | null;
+  byteSize: number;
+  dataBase64: string;
+} | null> {
+  const row = await db
+    .selectFrom("ai_attachment")
+    .select(["id", "media_type", "filename", "byte_size", "data_base64", "expires_at"])
+    .where("id", "=", id)
+    .where("user_id", "=", userId)
+    .executeTakeFirst();
+  if (!row || toIso(row.expires_at) <= new Date().toISOString()) {
+    return null;
+  }
+  return {
+    id: row.id,
+    mediaType: row.media_type,
+    filename: row.filename ?? null,
+    byteSize: row.byte_size,
+    dataBase64: row.data_base64,
+  };
+}
+
+export function extractAttachmentIds(messages: UIMessage[]): string[] {
+  const ids = new Set<string>();
+  for (const m of messages) {
+    for (const part of m.parts) {
+      if (part.type === "file" && typeof part.url === "string") {
+        const match = ATTACHMENT_REF_RE.exec(part.url);
+        if (match) ids.add(match[1]);
+      }
+    }
+  }
+  return Array.from(ids);
+}
+
+export async function extendAttachmentTtl(
+  userId: string,
+  ids: string[],
+  ttlMs = PERSISTED_ATTACHMENT_TTL_MS,
+): Promise<void> {
+  if (ids.length === 0) return;
+  const expiresIso = new Date(Date.now() + ttlMs).toISOString();
+  await db
+    .updateTable("ai_attachment")
+    .set({ expires_at: expiresIso })
+    .where("user_id", "=", userId)
+    .where("id", "in", ids)
+    .execute();
 }
 
 export async function resolveAttachmentRefs(
@@ -424,7 +482,24 @@ export async function isRunAborted(userId: string, runId: string): Promise<boole
   return row?.status === "aborted";
 }
 
+export async function reapStaleRunningRuns(userId: string): Promise<void> {
+  const now = new Date();
+  const staleCutoffIso = new Date(now.getTime() - STALE_RUNNING_MS).toISOString();
+  await db
+    .updateTable("ai_chat_run")
+    .set({
+      status: "error",
+      error_message: "The AI request timed out on the server. Tap Retry to try again.",
+      updated_at: now.toISOString(),
+    })
+    .where("user_id", "=", userId)
+    .where("status", "=", "running")
+    .where("updated_at", "<", staleCutoffIso)
+    .execute();
+}
+
 export async function getRun(userId: string, runId: string): Promise<SerializedAiRun | null> {
+  await reapStaleRunningRuns(userId);
   const row = await db
     .selectFrom("ai_chat_run")
     .selectAll()
@@ -435,7 +510,7 @@ export async function getRun(userId: string, runId: string): Promise<SerializedA
   return serializeRunRow(row);
 }
 
-export async function listRecentRuns(userId: string, limit = 20): Promise<SerializedAiRun[]> {
+async function listRecentRunsRaw(userId: string, limit = 20): Promise<SerializedAiRun[]> {
   const rows = await db
     .selectFrom("ai_chat_run")
     .selectAll()
@@ -444,4 +519,194 @@ export async function listRecentRuns(userId: string, limit = 20): Promise<Serial
     .limit(limit)
     .execute();
   return rows.map(serializeRunRow);
+}
+
+export async function listRecentRuns(userId: string, limit = 20): Promise<SerializedAiRun[]> {
+  await reapStaleRunningRuns(userId);
+  return listRecentRunsRaw(userId, limit);
+}
+
+function parseStoredParts(raw: string): UIMessage["parts"] {
+  const parsed = parseJsonSafe<unknown>(raw, []);
+  return Array.isArray(parsed) ? (parsed as UIMessage["parts"]) : [];
+}
+
+export async function listChatMessages(
+  userId: string,
+  limit = MAX_CHAT_HISTORY_MESSAGES,
+): Promise<UIMessage[]> {
+  const rows = await db
+    .selectFrom("ai_chat_message")
+    .select(["id", "role", "parts_json"])
+    .where("user_id", "=", userId)
+    .orderBy("seq", "desc")
+    .limit(limit)
+    .execute();
+  rows.reverse();
+  return rows.map((row) => ({
+    id: row.id,
+    role: row.role === "assistant" ? "assistant" : "user",
+    parts: parseStoredParts(row.parts_json),
+  }));
+}
+
+export async function upsertChatMessage(
+  userId: string,
+  params: { message: UIMessage; runId?: string | null },
+): Promise<void> {
+  const existing = await db
+    .selectFrom("ai_chat_message")
+    .select(["id", "user_id"])
+    .where("id", "=", params.message.id)
+    .executeTakeFirst();
+
+  if (existing && existing.user_id !== userId) {
+    throw new AiRunError("Invalid message id", 409);
+  }
+
+  const nowIso = new Date().toISOString();
+  const partsJson = JSON.stringify(params.message.parts);
+
+  if (existing) {
+    const patch: {
+      parts_json: string;
+      updated_at: string;
+      run_id?: string | null;
+    } = {
+      parts_json: partsJson,
+      updated_at: nowIso,
+    };
+    if (params.runId !== undefined) {
+      patch.run_id = params.runId;
+    }
+    await db
+      .updateTable("ai_chat_message")
+      .set(patch)
+      .where("id", "=", params.message.id)
+      .where("user_id", "=", userId)
+      .execute();
+  } else {
+    const last = await db
+      .selectFrom("ai_chat_message")
+      .select("seq")
+      .where("user_id", "=", userId)
+      .orderBy("seq", "desc")
+      .limit(1)
+      .executeTakeFirst();
+    const nextSeq = (last?.seq ?? 0) + 1;
+    await db
+      .insertInto("ai_chat_message")
+      .values({
+        id: params.message.id,
+        user_id: userId,
+        role: params.message.role === "assistant" ? "assistant" : "user",
+        parts_json: partsJson,
+        run_id: params.runId ?? null,
+        seq: nextSeq,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .execute();
+  }
+
+  await extendAttachmentTtl(userId, extractAttachmentIds([params.message]));
+}
+
+export async function deleteTrailingAssistantMessages(
+  userId: string,
+): Promise<UIMessage | null> {
+  const lastUser = await db
+    .selectFrom("ai_chat_message")
+    .select(["id", "role", "parts_json", "seq"])
+    .where("user_id", "=", userId)
+    .where("role", "=", "user")
+    .orderBy("seq", "desc")
+    .limit(1)
+    .executeTakeFirst();
+
+  if (!lastUser) return null;
+
+  await db
+    .deleteFrom("ai_chat_message")
+    .where("user_id", "=", userId)
+    .where("seq", ">", lastUser.seq)
+    .execute();
+
+  return {
+    id: lastUser.id,
+    role: "user",
+    parts: parseStoredParts(lastUser.parts_json),
+  };
+}
+
+export async function clearChatHistory(userId: string): Promise<void> {
+  const runningRuns = await db
+    .selectFrom("ai_chat_run")
+    .select("id")
+    .where("user_id", "=", userId)
+    .where("status", "=", "running")
+    .execute();
+  for (const r of runningRuns) {
+    await cancelRun(userId, r.id);
+  }
+
+  const storedMessages = await db
+    .selectFrom("ai_chat_message")
+    .select(["id", "role", "parts_json"])
+    .where("user_id", "=", userId)
+    .execute();
+
+  const attachmentIds = extractAttachmentIds(
+    storedMessages.map((row) => ({
+      id: row.id,
+      role: row.role === "assistant" ? "assistant" : "user",
+      parts: parseStoredParts(row.parts_json),
+    })),
+  );
+  if (attachmentIds.length > 0) {
+    await db
+      .deleteFrom("ai_attachment")
+      .where("user_id", "=", userId)
+      .where("id", "in", attachmentIds)
+      .execute();
+  }
+
+  await db.deleteFrom("ai_chat_message").where("user_id", "=", userId).execute();
+  await db.deleteFrom("ai_chat_run").where("user_id", "=", userId).execute();
+}
+
+export function buildModelContextMessages(
+  messages: UIMessage[],
+  maxMessages = 20,
+): UIMessage[] {
+  let sliced = messages.slice(-maxMessages);
+  while (sliced.length > 0 && sliced[0]?.role === "assistant") {
+    sliced = sliced.slice(1);
+  }
+  return sliced.map((msg, idx, arr) => {
+    if (idx === arr.length - 1) return msg;
+    const withoutFiles = msg.parts.filter((p) => p.type !== "file");
+    return {
+      ...msg,
+      parts:
+        withoutFiles.length > 0
+          ? withoutFiles
+          : [{ type: "text", text: "[Attached image]" }],
+    };
+  });
+}
+
+export async function getChatState(userId: string): Promise<{
+  messages: UIMessage[];
+  activeRun: SerializedAiRun | null;
+  latestRun: SerializedAiRun | null;
+}> {
+  await reapStaleRunningRuns(userId);
+  const [messages, recentRuns] = await Promise.all([
+    listChatMessages(userId, MAX_CHAT_HISTORY_MESSAGES),
+    listRecentRunsRaw(userId, 5),
+  ]);
+  const activeRun = recentRuns.find((r) => r.status === "running") ?? null;
+  const latestRun = recentRuns[0] ?? null;
+  return { messages, activeRun, latestRun };
 }

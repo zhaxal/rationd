@@ -9,6 +9,7 @@ export interface MockResponse {
   statusCode: number;
   headers: Record<string, string | string[]>;
   body: string;
+  rawBody: Buffer;
   json: <T = unknown>() => T;
   cookieHeader: () => string;
 }
@@ -49,11 +50,13 @@ export async function invokeHandler(
     const finish = () => {
       if (resolved) return;
       resolved = true;
-      const text = Buffer.concat(chunks).toString("utf8");
+      const raw = Buffer.concat(chunks);
+      const text = raw.toString("utf8");
       resolve({
         statusCode,
         headers,
         body: text,
+        rawBody: raw,
         json: <T = unknown>() => JSON.parse(text) as T,
         cookieHeader: () => {
           const sc = headers["set-cookie"];

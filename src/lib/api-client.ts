@@ -505,7 +505,22 @@ export const api = {
     request<{ ok: boolean; status: string }>(`/api/ai/runs/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  getAiChat: () => request<AiChatStateResponse>("/api/ai/chat"),
+  clearAiChat: () =>
+    request<{ ok: boolean }>("/api/ai/chat", {
+      method: "DELETE",
+    }),
 };
+
+export interface AiChatStateResponse {
+  messages: Array<{
+    id: string;
+    role: "user" | "assistant";
+    parts: Array<Record<string, unknown>>;
+  }>;
+  activeRun: AiRunResponse | null;
+  latestRun: AiRunResponse | null;
+}
 
 export type { AiMutatedFlags, AiProvider } from "./ai-models";
 

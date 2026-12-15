@@ -36,6 +36,17 @@ export interface AiAttachment {
   user_id: string;
 }
 
+export interface AiChatMessageRow {
+  created_at: string;
+  id: string;
+  parts_json: string;
+  role: string;
+  run_id: string | null;
+  seq: number;
+  updated_at: string;
+  user_id: string;
+}
+
 export interface AiChatRun {
   created_at: string;
   current_date: string | null;
@@ -222,6 +233,7 @@ export interface WorkoutSet {
 export interface DB {
   account: Account;
   ai_attachment: AiAttachment;
+  ai_chat_message: AiChatMessageRow;
   ai_chat_run: AiChatRun;
   ai_settings: AiSettings;
   exercise: Exercise;

@@ -38,7 +38,7 @@ import {
 import { ToastProvider, useToast } from "@/components/Toast";
 import BottomNav, { type Tab } from "@/components/BottomNav";
 import { clearRestTimerStorage, setRestTimerUser, subscribeRestTimerEnd } from "@/components/RestTimer";
-import { hasPersistedActiveAiRun } from "@/lib/ai-media-store";
+import { hasPendingOfflineAiMessage } from "@/lib/ai-media-store";
 import AiChatTab, { clearAiChatHistory } from "@/components/AiChatTab";
 import FoodTab, { type Meal } from "@/components/FoodTab";
 import SettingsTab from "@/components/SettingsTab";
@@ -497,9 +497,15 @@ function Dashboard() {
         setOrigin(window.location.origin);
         setReady(true);
 
-        hasPersistedActiveAiRun(user.id)
-          .then((hasRun) => {
-            if (!cancelled && hasRun) setAiStickyMounted(true);
+        hasPendingOfflineAiMessage(user.id)
+          .then((hasOffline) => {
+            if (!cancelled && hasOffline) setAiStickyMounted(true);
+          })
+          .catch(() => {});
+        api
+          .getAiChat()
+          .then((chat) => {
+            if (!cancelled && chat.activeRun) setAiStickyMounted(true);
           })
           .catch(() => {});
       } catch (e) {
@@ -1175,6 +1181,7 @@ function Dashboard() {
       {aiMounted && (
         <div className={tab === "ai" ? "block" : "hidden"} aria-hidden={tab !== "ai"}>
           <AiChatTab
+            key={userId || "anon"}
             userId={userId}
             date={date}
             isVisible={tab === "ai"}

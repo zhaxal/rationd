@@ -1,5 +1,3 @@
-import type { UIMessage } from "ai";
-
 export type AttachmentStageStatus = "uploading" | "staged" | "error";
 
 export interface LocalDraftAttachment {
@@ -14,21 +12,20 @@ export interface LocalDraftAttachment {
   error?: string;
 }
 
-export interface PersistedAiRun {
+export interface PendingOfflineMessage {
   runId: string;
   userMessageId: string;
   currentDate: string;
-  status: "queued" | "sending" | "running";
-  startedAt: number;
-  payloadMessages: UIMessage[];
+  text: string;
+  attachments: LocalDraftAttachment[];
+  createdAt: number;
 }
 
 export interface AiUserVault {
   userId: string;
-  messages: UIMessage[];
   draftText: string;
   draftAttachments: LocalDraftAttachment[];
-  activeRun: PersistedAiRun | null;
+  pendingOfflineMessage: PendingOfflineMessage | null;
   updatedAt: number;
 }
 
@@ -38,34 +35,50 @@ const DB_VERSION = 1;
 const LEGACY_STORAGE_PREFIX = "rationd.ai.chat.";
 
 const memoryVault = new Map<string, AiUserVault>();
+const vaultQueues = new Map<string, Promise<unknown>>();
 
 function emptyVault(userId: string): AiUserVault {
   return {
     userId,
-    messages: [],
     draftText: "",
     draftAttachments: [],
-    activeRun: null,
+    pendingOfflineMessage: null,
     updatedAt: Date.now(),
   };
 }
 
-function compactMessagesForStorage(messages: UIMessage[]): UIMessage[] {
-  return messages.slice(-30).map((m) => ({
-    ...m,
-    parts: m.parts.map((p) => {
-      if (
-        p.type === "file" &&
-        typeof p.url === "string" &&
-        p.url.startsWith("data:") &&
-        p.url.length > 35_000
-      ) {
-        // Drop huge raw data URLs from persistent history while preserving tiny thumbnails (<35KB)
-        return { ...p, url: "" };
-      }
-      return p;
-    }).filter((p) => !(p.type === "file" && !p.url)),
-  }));
+function normalizeVault(userId: string, raw: unknown): AiUserVault {
+  if (!raw || typeof raw !== "object") {
+    return emptyVault(userId);
+  }
+  const obj = raw as Partial<AiUserVault>;
+  return {
+    userId,
+    draftText: typeof obj.draftText === "string" ? obj.draftText : "",
+    draftAttachments: Array.isArray(obj.draftAttachments) ? obj.draftAttachments : [],
+    pendingOfflineMessage:
+      obj.pendingOfflineMessage && typeof obj.pendingOfflineMessage === "object"
+        ? obj.pendingOfflineMessage
+        : null,
+    updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : Date.now(),
+  };
+}
+
+function serializeVaultOp<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const key = userId || "__default__";
+  const prev = vaultQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  vaultQueues.set(key, settled);
+  void settled.then(() => {
+    if (vaultQueues.get(key) === settled) {
+      vaultQueues.delete(key);
+    }
+  });
+  return next;
 }
 
 function openVaultDb(): Promise<IDBDatabase | null> {
@@ -99,8 +112,8 @@ async function readIdbVault(userId: string): Promise<AiUserVault | null> {
       const tx = db.transaction(STORE_NAME, "readonly");
       const req = tx.objectStore(STORE_NAME).get(userId);
       req.onsuccess = () => {
-        const res = req.result as AiUserVault | undefined;
-        resolve(res ?? memoryVault.get(userId) ?? null);
+        const res = req.result;
+        resolve(res ? normalizeVault(userId, res) : memoryVault.get(userId) ?? null);
       };
       req.onerror = () => resolve(memoryVault.get(userId) ?? null);
     } catch {
@@ -139,43 +152,16 @@ async function writeIdbVault(vault: AiUserVault): Promise<void> {
   });
 }
 
-function migrateLegacySessionMessages(userId: string): UIMessage[] {
-  if (!userId || typeof sessionStorage === "undefined") return [];
-  try {
-    const raw = sessionStorage.getItem(`${LEGACY_STORAGE_PREFIX}${userId}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const out: UIMessage[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const m = item as Record<string, unknown>;
-      if (m.role !== "user" && m.role !== "assistant") continue;
-      if (typeof m.id !== "string") continue;
-      if (Array.isArray(m.parts)) out.push(item as UIMessage);
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 export async function loadAiVault(userId: string): Promise<AiUserVault> {
   if (!userId) return emptyVault("");
-  const stored = await readIdbVault(userId);
-  if (stored) {
-    memoryVault.set(userId, stored);
-    return stored;
-  }
-  const migrated = migrateLegacySessionMessages(userId);
-  const initial: AiUserVault = {
-    ...emptyVault(userId),
-    messages: compactMessagesForStorage(migrated),
-  };
-  if (migrated.length > 0) {
-    await writeIdbVault(initial);
-  }
-  return initial;
+  return serializeVaultOp(userId, async () => {
+    const stored = await readIdbVault(userId);
+    if (stored) {
+      memoryVault.set(userId, stored);
+      return stored;
+    }
+    return emptyVault(userId);
+  });
 }
 
 export async function updateAiVault(
@@ -183,24 +169,13 @@ export async function updateAiVault(
   updater: (prev: AiUserVault) => AiUserVault,
 ): Promise<AiUserVault> {
   if (!userId) return emptyVault("");
-  const current = (await readIdbVault(userId)) ?? emptyVault(userId);
-  const next = updater({
-    ...current,
-    messages: compactMessagesForStorage(current.messages),
+  return serializeVaultOp(userId, async () => {
+    const current = (await readIdbVault(userId)) ?? emptyVault(userId);
+    const next = normalizeVault(userId, updater(current));
+    next.updatedAt = Date.now();
+    await writeIdbVault(next);
+    return next;
   });
-  next.userId = userId;
-  next.updatedAt = Date.now();
-  next.messages = compactMessagesForStorage(next.messages);
-  await writeIdbVault(next);
-  return next;
-}
-
-export async function saveAiVaultMessages(userId: string, messages: UIMessage[]): Promise<void> {
-  if (!userId) return;
-  await updateAiVault(userId, (prev) => ({
-    ...prev,
-    messages: compactMessagesForStorage(messages),
-  }));
 }
 
 export async function saveAiVaultDraft(
@@ -216,65 +191,72 @@ export async function saveAiVaultDraft(
   }));
 }
 
-export async function saveAiVaultActiveRun(
+export async function saveAiVaultPendingMessage(
   userId: string,
-  activeRun: PersistedAiRun | null,
+  pendingOfflineMessage: PendingOfflineMessage | null,
 ): Promise<void> {
   if (!userId) return;
   await updateAiVault(userId, (prev) => ({
     ...prev,
-    activeRun,
+    pendingOfflineMessage,
   }));
 }
 
 export async function clearAiVault(userId?: string): Promise<void> {
-  if (typeof sessionStorage !== "undefined") {
-    try {
-      if (userId) {
-        sessionStorage.removeItem(`${LEGACY_STORAGE_PREFIX}${userId}`);
-      } else {
-        const keys: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (k && k.startsWith(LEGACY_STORAGE_PREFIX)) keys.push(k);
-        }
-        for (const k of keys) sessionStorage.removeItem(k);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (userId) {
-    memoryVault.delete(userId);
-  } else {
-    memoryVault.clear();
-  }
-
-  const db = await openVaultDb();
-  if (!db) return;
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      if (userId) store.delete(userId);
-      else store.clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch {
-      resolve();
-    } finally {
+  const clearWork = async () => {
+    if (typeof sessionStorage !== "undefined") {
       try {
-        db.close();
+        if (userId) {
+          sessionStorage.removeItem(`${LEGACY_STORAGE_PREFIX}${userId}`);
+        } else {
+          const keys: string[] = [];
+          for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i);
+            if (k && k.startsWith(LEGACY_STORAGE_PREFIX)) keys.push(k);
+          }
+          for (const k of keys) sessionStorage.removeItem(k);
+        }
       } catch {
         // ignore
       }
     }
-  });
+
+    if (userId) {
+      memoryVault.delete(userId);
+    } else {
+      memoryVault.clear();
+    }
+
+    const db = await openVaultDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        if (userId) store.delete(userId);
+        else store.clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      } finally {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+    });
+  };
+
+  if (userId) {
+    return serializeVaultOp(userId, clearWork);
+  }
+  return clearWork();
 }
 
-export async function hasPersistedActiveAiRun(userId: string): Promise<boolean> {
+export async function hasPendingOfflineAiMessage(userId: string): Promise<boolean> {
   if (!userId) return false;
   const vault = await readIdbVault(userId);
-  return Boolean(vault?.activeRun);
+  return Boolean(vault?.pendingOfflineMessage);
 }

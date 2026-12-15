@@ -21,13 +21,19 @@ import {
   AiRunError,
   ALLOWED_ATTACHMENT_MIME,
   ATTACHMENT_REF_RE,
+  buildModelContextMessages,
   checkpointRun,
+  clearChatHistory,
+  deleteTrailingAssistantMessages,
   finishRun,
+  getChatState,
   isRunAborted,
+  listChatMessages,
   MAX_RESOLVED_IMAGE_CHARS,
   resolveAttachmentRefs,
   RUN_ID_RE,
   startOrLookupRun,
+  upsertChatMessage,
   type SerializedAiRun,
 } from "@/lib/ai-runs";
 import { checkSameOriginCsrf, getAuthUser, RateLimiter } from "@/lib/get-user";
@@ -62,6 +68,109 @@ function validateDataImageUrl(url: string, mediaType: string): boolean {
   return payload.length > 0 && payload.length <= MAX_RESOLVED_IMAGE_CHARS;
 }
 
+function validateSingleUiMessage(
+  rawMsg: unknown,
+  opts?: { requireUserRole?: boolean; initialImageChars?: number },
+):
+  | { ok: true; message: UIMessage; totalImageChars: number }
+  | { ok: false; status: number; error: string } {
+  if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+    return { ok: false, status: 422, error: "Each message must be an object" };
+  }
+  const m = rawMsg as Record<string, unknown>;
+  if (opts?.requireUserRole) {
+    if (m.role !== "user") {
+      return { ok: false, status: 422, error: "Submitted message role must be user" };
+    }
+  } else if (m.role !== "user" && m.role !== "assistant") {
+    return { ok: false, status: 422, error: "Each message role must be user or assistant" };
+  }
+  if (!Array.isArray(m.parts)) {
+    return { ok: false, status: 422, error: "Each message must have a parts array" };
+  }
+  if (m.parts.length > MAX_PARTS_PER_MESSAGE) {
+    return {
+      ok: false,
+      status: 422,
+      error: `Each message may contain at most ${MAX_PARTS_PER_MESSAGE} parts`,
+    };
+  }
+
+  let textLen = 0;
+  let imageCount = 0;
+  let totalImageChars = opts?.initialImageChars ?? 0;
+
+  for (const part of m.parts) {
+    if (!part || typeof part !== "object" || Array.isArray(part)) {
+      return { ok: false, status: 422, error: "Invalid message part" };
+    }
+    const p = part as Record<string, unknown>;
+    if (p.type === "text") {
+      if (typeof p.text !== "string") {
+        return { ok: false, status: 422, error: "Text part must contain a string" };
+      }
+      textLen += p.text.length;
+      if (textLen > MAX_TEXT_LEN) {
+        return {
+          ok: false,
+          status: 422,
+          error: `Each message text must be up to ${MAX_TEXT_LEN} characters`,
+        };
+      }
+    } else if (p.type === "file") {
+      imageCount += 1;
+      if (imageCount > MAX_IMAGES_PER_MESSAGE) {
+        return {
+          ok: false,
+          status: 422,
+          error: `At most ${MAX_IMAGES_PER_MESSAGE} images per message`,
+        };
+      }
+      if (typeof p.mediaType !== "string" || !ALLOWED_ATTACHMENT_MIME.has(p.mediaType)) {
+        return { ok: false, status: 422, error: "Unsupported image mediaType" };
+      }
+      if (typeof p.url !== "string") {
+        return { ok: false, status: 422, error: "Image attachment URL is required" };
+      }
+      const isAttachmentRef = ATTACHMENT_REF_RE.test(p.url);
+      const isDataUrl = validateDataImageUrl(p.url, p.mediaType);
+      if (!isAttachmentRef && !isDataUrl) {
+        return {
+          ok: false,
+          status: 422,
+          error: "Image attachment must be a staged attachment:// ref or base64 data URL matching mediaType",
+        };
+      }
+      if (isDataUrl) {
+        totalImageChars += p.url.length;
+        if (totalImageChars > MAX_RESOLVED_IMAGE_CHARS) {
+          return {
+            ok: false,
+            status: 413,
+            error: "Total image attachment size exceeds limit",
+          };
+        }
+      }
+    }
+  }
+
+  const normalizedId =
+    typeof m.id === "string" && m.id.trim().length > 0
+      ? m.id.trim().slice(0, 128)
+      : crypto.randomUUID();
+
+  return {
+    ok: true,
+    totalImageChars,
+    message: {
+      ...(rawMsg as UIMessage),
+      id: normalizedId,
+      role: m.role === "assistant" ? "assistant" : "user",
+      parts: m.parts as UIMessage["parts"],
+    },
+  };
+}
+
 function validateUiMessages(
   rawMessages: unknown,
 ): { ok: true; messages: UIMessage[] } | { ok: false; status: number; error: string } {
@@ -91,85 +200,17 @@ function validateUiMessages(
   const validated: UIMessage[] = [];
 
   for (const rawMsg of sliced) {
-    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
-      return { ok: false, status: 422, error: "Each message must be an object" };
-    }
-    const m = rawMsg as Record<string, unknown>;
-    if (m.role !== "user" && m.role !== "assistant") {
-      return { ok: false, status: 422, error: "Each message role must be user or assistant" };
-    }
-    if (!Array.isArray(m.parts)) {
-      return { ok: false, status: 422, error: "Each message must have a parts array" };
-    }
-    if (m.parts.length > MAX_PARTS_PER_MESSAGE) {
-      return {
-        ok: false,
-        status: 422,
-        error: `Each message may contain at most ${MAX_PARTS_PER_MESSAGE} parts`,
-      };
-    }
-
-    let textLen = 0;
-    let imageCount = 0;
-
-    for (const part of m.parts) {
-      if (!part || typeof part !== "object" || Array.isArray(part)) {
-        return { ok: false, status: 422, error: "Invalid message part" };
-      }
-      const p = part as Record<string, unknown>;
-      if (p.type === "text") {
-        if (typeof p.text !== "string") {
-          return { ok: false, status: 422, error: "Text part must contain a string" };
-        }
-        textLen += p.text.length;
-        if (textLen > MAX_TEXT_LEN) {
-          return {
-            ok: false,
-            status: 422,
-            error: `Each message text must be up to ${MAX_TEXT_LEN} characters`,
-          };
-        }
-      } else if (p.type === "file") {
-        imageCount += 1;
-        if (imageCount > MAX_IMAGES_PER_MESSAGE) {
-          return {
-            ok: false,
-            status: 422,
-            error: `At most ${MAX_IMAGES_PER_MESSAGE} images per message`,
-          };
-        }
-        if (typeof p.mediaType !== "string" || !ALLOWED_ATTACHMENT_MIME.has(p.mediaType)) {
-          return { ok: false, status: 422, error: "Unsupported image mediaType" };
-        }
-        if (typeof p.url !== "string") {
-          return { ok: false, status: 422, error: "Image attachment URL is required" };
-        }
-        const isAttachmentRef = ATTACHMENT_REF_RE.test(p.url);
-        const isDataUrl = validateDataImageUrl(p.url, p.mediaType);
-        if (!isAttachmentRef && !isDataUrl) {
-          return {
-            ok: false,
-            status: 422,
-            error: "Image attachment must be a staged attachment:// ref or base64 data URL matching mediaType",
-          };
-        }
-        if (isDataUrl) {
-          totalImageChars += p.url.length;
-          if (totalImageChars > MAX_RESOLVED_IMAGE_CHARS) {
-            return {
-              ok: false,
-              status: 413,
-              error: "Total image attachment size exceeds limit",
-            };
-          }
-        }
-      }
-    }
-
-    validated.push(rawMsg as UIMessage);
+    const res = validateSingleUiMessage(rawMsg, { initialImageChars: totalImageChars });
+    if (!res.ok) return res;
+    totalImageChars = res.totalImageChars;
+    validated.push(res.message);
   }
 
   return { ok: true, messages: validated };
+}
+
+function hasPersistableParts(msg: UIMessage | null | undefined): msg is UIMessage {
+  return Boolean(msg && Array.isArray(msg.parts) && msg.parts.length > 0);
 }
 
 function buildReplayStream(run: SerializedAiRun) {
@@ -353,8 +394,43 @@ export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,
 ) {
+  if (req.method === "GET") {
+    try {
+      const user = await getAuthUser(req, res);
+      if (!user) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+      const state = await getChatState(user.id);
+      res.status(200).json(state);
+      return;
+    } catch (err) {
+      console.error("Error in ai/chat GET handler:", err);
+      res.status(500).json({ error: "Internal Server Error" });
+      return;
+    }
+  }
+
+  if (req.method === "DELETE") {
+    if (!checkSameOriginCsrf(req, res)) return;
+    try {
+      const user = await getAuthUser(req, res);
+      if (!user) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
+      await clearChatHistory(user.id);
+      res.status(200).json({ ok: true });
+      return;
+    } catch (err) {
+      console.error("Error in ai/chat DELETE handler:", err);
+      res.status(500).json({ error: "Internal Server Error" });
+      return;
+    }
+  }
+
   if (req.method !== "POST") {
-    res.setHeader("Allow", ["POST"]);
+    res.setHeader("Allow", ["GET", "POST", "DELETE"]);
     res.status(405).end(`Method ${req.method} Not Allowed`);
     return;
   }
@@ -394,10 +470,34 @@ export default async function handler(
     }
     const b = body as Record<string, unknown>;
 
-    const checked = validateUiMessages(b.messages);
-    if (!checked.ok) {
-      res.status(checked.status).json({ error: checked.error });
+    if (b.mode !== undefined && b.mode !== "send" && b.mode !== "regenerate") {
+      res.status(422).json({ error: "mode must be 'send' or 'regenerate'" });
       return;
+    }
+    const mode = b.mode === "regenerate" ? "regenerate" : "send";
+
+    let singleMessage: UIMessage | null = null;
+    let legacyMessages: UIMessage[] | null = null;
+    if (mode === "send") {
+      if (b.message !== undefined) {
+        const singleChecked = validateSingleUiMessage(b.message, { requireUserRole: true });
+        if (!singleChecked.ok) {
+          res.status(singleChecked.status).json({ error: singleChecked.error });
+          return;
+        }
+        if (singleChecked.message.parts.length === 0) {
+          res.status(422).json({ error: "message.parts must not be empty" });
+          return;
+        }
+        singleMessage = singleChecked.message;
+      } else {
+        const checked = validateUiMessages(b.messages);
+        if (!checked.ok) {
+          res.status(checked.status).json({ error: checked.error });
+          return;
+        }
+        legacyMessages = checked.messages;
+      }
     }
 
     let currentDate: string | undefined;
@@ -423,10 +523,17 @@ export default async function handler(
       runId = crypto.randomUUID();
     }
 
+    const lookupMessages =
+      mode === "regenerate"
+        ? []
+        : singleMessage
+          ? [singleMessage]
+          : (legacyMessages ?? []);
+
     const runLookup = await startOrLookupRun(user.id, {
       runId,
       currentDate,
-      messages: checked.messages,
+      messages: lookupMessages,
     });
 
     if (runLookup.kind === "replay") {
@@ -468,6 +575,46 @@ export default async function handler(
       return;
     }
 
+    let canonicalMessages: UIMessage[];
+    if (mode === "regenerate") {
+      const lastUser = await deleteTrailingAssistantMessages(user.id);
+      if (!lastUser) {
+        await finishRun(user.id, runId, {
+          status: "error",
+          mutatedTools,
+          errorMessage: "No user message to retry",
+        }).catch(() => undefined);
+        finalized = true;
+        res.status(400).json({ error: "No user message to retry" });
+        return;
+      }
+      canonicalMessages = await listChatMessages(user.id, MAX_MESSAGES);
+    } else if (singleMessage) {
+      await upsertChatMessage(user.id, { message: singleMessage, runId });
+      canonicalMessages = await listChatMessages(user.id, MAX_MESSAGES);
+    } else {
+      const incoming = legacyMessages ?? [];
+      const existingHistory = await listChatMessages(user.id, MAX_MESSAGES);
+      if (existingHistory.length === 0) {
+        const lastUserIdx = incoming.reduce(
+          (acc, m, idx) => (m.role === "user" ? idx : acc),
+          -1,
+        );
+        for (let i = 0; i < incoming.length; i++) {
+          await upsertChatMessage(user.id, {
+            message: incoming[i],
+            runId: i === lastUserIdx ? runId : null,
+          });
+        }
+      } else {
+        const lastUser = [...incoming].reverse().find((m) => m.role === "user");
+        if (lastUser) {
+          await upsertChatMessage(user.id, { message: lastUser, runId });
+        }
+      }
+      canonicalMessages = await listChatMessages(user.id, MAX_MESSAGES);
+    }
+
     // Consume rate-limit quota only for new active executions after validation + replay checks.
     const gate = aiChatLimiter.hit(user.id);
     if (!gate.allowed) {
@@ -482,7 +629,8 @@ export default async function handler(
       return;
     }
 
-    const resolvedMessages = await resolveAttachmentRefs(user.id, checked.messages);
+    const modelInput = buildModelContextMessages(canonicalMessages, MAX_MESSAGES);
+    const resolvedMessages = await resolveAttachmentRefs(user.id, modelInput);
     apiKey = decryptSecret(settings.api_key_enc);
 
     // IMPORTANT: Never abort on req/res socket close — mobile PWAs suspend connections on backgrounding.
@@ -505,7 +653,7 @@ export default async function handler(
       messages: resolvedMessages,
       currentDate,
       abortSignal: abortController.signal,
-      originalMessages: checked.messages,
+      originalMessages: canonicalMessages,
       generateMessageId: () => `run-${runId}`,
       onBeforeToolExecute: async () => {
         if (abortController.signal.aborted || (await isRunAborted(user.id, runId))) {
@@ -524,6 +672,14 @@ export default async function handler(
         }).catch((err) => {
           console.error("Failed to checkpoint AI run:", err);
         });
+        if (hasPersistableParts(responseMessage)) {
+          await upsertChatMessage(user.id, {
+            message: responseMessage,
+            runId,
+          }).catch((err) => {
+            console.error("Failed to persist checkpointed AI chat message:", err);
+          });
+        }
       },
       onEnd: async ({ responseMessage, isAborted, outcome }) => {
         latestResponseMessage = responseMessage;
@@ -547,6 +703,14 @@ export default async function handler(
         }).catch((err) => {
           console.error("Failed to finalize AI run:", err);
         });
+        if (hasPersistableParts(responseMessage)) {
+          await upsertChatMessage(user.id, {
+            message: responseMessage,
+            runId,
+          }).catch((err) => {
+            console.error("Failed to persist finalized AI chat message:", err);
+          });
+        }
         finalized = true;
       },
     });
@@ -570,6 +734,12 @@ export default async function handler(
               ? "Stopped by user"
               : formatStreamError(streamErr, apiKey),
           }).catch(() => undefined);
+          if (hasPersistableParts(latestResponseMessage)) {
+            await upsertChatMessage(user.id, {
+              message: latestResponseMessage,
+              runId,
+            }).catch(() => undefined);
+          }
           finalized = true;
         }
       } finally {
@@ -606,6 +776,12 @@ export default async function handler(
         mutatedTools,
         errorMessage: msg,
       }).catch(() => undefined);
+      if (hasPersistableParts(latestResponseMessage)) {
+        await upsertChatMessage(user.id, {
+          message: latestResponseMessage,
+          runId,
+        }).catch(() => undefined);
+      }
     }
 
     if (res.headersSent) {

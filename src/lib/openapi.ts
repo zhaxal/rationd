@@ -941,6 +941,25 @@ export function buildOpenApiDocument(baseUrl?: string) {
         },
       },
       "/ai/attachments": {
+        get: {
+          tags: ["AI"],
+          summary: "Fetch a persisted image attachment by ID for the signed-in user",
+          parameters: [{ name: "id", in: "query", required: true, schema: { type: "string" } }],
+          responses: {
+            "200": {
+              description: "Image bytes",
+              content: {
+                "image/jpeg": { schema: { type: "string", format: "binary" } },
+                "image/png": { schema: { type: "string", format: "binary" } },
+                "image/webp": { schema: { type: "string", format: "binary" } },
+                "image/gif": { schema: { type: "string", format: "binary" } },
+              },
+            },
+            "401": unauthorizedResp,
+            "404": notFoundResp,
+            "422": validationResp,
+          },
+        },
         post: {
           tags: ["AI"],
           summary: "Stage a compressed image attachment prior to sending an AI chat turn",
@@ -980,15 +999,34 @@ export function buildOpenApiDocument(baseUrl?: string) {
         },
       },
       "/ai/chat": {
+        get: {
+          tags: ["AI"],
+          summary: "Load persisted AI chat messages and active/latest run status",
+          responses: {
+            "200": jsonResponse("Persisted chat state", {
+              type: "object",
+              properties: {
+                messages: { type: "array", items: { type: "object" } },
+                activeRun: { type: ["object", "null"] },
+                latestRun: { type: ["object", "null"] },
+              },
+            }),
+            "401": unauthorizedResp,
+          },
+        },
         post: {
           tags: ["AI"],
           summary: "Run a durable streaming AI assistant turn (detaches cleanly on client suspend)",
           requestBody: jsonBody({
             type: "object",
-            required: ["messages"],
             properties: {
               runId: { type: "string", description: "Optional idempotency run ID for reconnect/replay" },
               currentDate: { type: "string", example: "2026-12-13" },
+              mode: { type: "string", enum: ["send", "regenerate"] },
+              message: {
+                type: "object",
+                description: "Single new user UIMessage to append and persist on backend",
+              },
               messages: {
                 type: "array",
                 items: {
@@ -1020,6 +1058,14 @@ export function buildOpenApiDocument(baseUrl?: string) {
             "413": { description: "Attachment payload exceeds limit" },
             "422": validationResp,
             "429": { description: "Rate limited" },
+          },
+        },
+        delete: {
+          tags: ["AI"],
+          summary: "Clear persisted AI chat messages, runs, and attached photos for the user",
+          responses: {
+            "200": jsonResponse("Cleared", { type: "object", properties: { ok: { type: "boolean" } } }),
+            "401": unauthorizedResp,
           },
         },
       },

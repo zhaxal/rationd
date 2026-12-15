@@ -787,6 +787,24 @@ describe("in-app BYOK AI assistant", () => {
         .where("user_id", "=", userId)
         .execute();
       assert.equal(entriesAfterReplay.length, 1);
+
+      const chatStateRes = await invokeHandler(aiChatHandler, {
+        method: "GET",
+        headers: { cookie },
+      });
+      assert.equal(chatStateRes.statusCode, 200);
+      const chatState = chatStateRes.json<{
+        messages: Array<{ id: string; role: string }>;
+        activeRun: unknown;
+      }>();
+      assert.equal(chatState.activeRun, null);
+      assert.deepEqual(
+        chatState.messages.map((m) => [m.id, m.role]),
+        [
+          ["msg-detached", "user"],
+          [`run-${runId}`, "assistant"],
+        ],
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -809,12 +827,400 @@ describe("in-app BYOK AI assistant", () => {
     assert.equal(delRes.json<{ ok: boolean; status: string }>().status, "aborted");
     assert.equal(await isRunAborted(userId, cancelRunId), true);
 
-    const getRes = await invokeHandler(aiRunByIdHandler, {
+      const getRes = await invokeHandler(aiRunByIdHandler, {
+        method: "GET",
+        headers: { cookie },
+        query: { id: cancelRunId },
+      });
+      assert.equal(getRes.statusCode, 200);
+      assert.equal(getRes.json<{ run: { status: string } }>().run.status, "aborted");
+    });
+
+  it("persists multi-turn chat history on backend and syncs across GET /api/ai/chat", async () => {
+    await invokeHandler(aiSettingsHandler, {
+      method: "PUT",
+      headers: { cookie },
+      body: {
+        provider: "gemini",
+        model: "gemini-4-hydrogen",
+        apiKey: "AIzaSyPersistChatKey",
+      },
+    });
+
+    const sseResponse = (events: unknown[]) =>
+      new Response(
+        events.map((ev) => `data: ${JSON.stringify(ev)}\n\n`).join(""),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+
+    const capturedBodies: string[] = [];
+    const originalFetch = globalThis.fetch;
+    let callNum = 0;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      callNum += 1;
+      capturedBodies.push(typeof init?.body === "string" ? init.body : "");
+      if (callNum === 1) {
+        return sseResponse([
+          {
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [
+                    {
+                      functionCall: {
+                        name: "log_meal",
+                        args: {
+                          name: "Two Boiled Eggs",
+                          calories: 140,
+                          protein: 12,
+                          carbs: 1,
+                          fat: 10,
+                          mealType: "breakfast",
+                          date: "2026-09-15",
+                        },
+                      },
+                    },
+                  ],
+                },
+                finishReason: "STOP",
+              },
+            ],
+          },
+        ]);
+      }
+      if (callNum === 2) {
+        return sseResponse([
+          {
+            candidates: [
+              {
+                content: { role: "model", parts: [{ text: "Logged two boiled eggs (140 kcal)." }] },
+                finishReason: "STOP",
+              },
+            ],
+          },
+        ]);
+      }
+      return sseResponse([
+        {
+          candidates: [
+            {
+              content: { role: "model", parts: [{ text: "You had 12g protein from those eggs." }] },
+              finishReason: "STOP",
+            },
+          ],
+        },
+      ]);
+    }) as typeof fetch;
+
+    try {
+      const turn1 = await invokeHandler(aiChatHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: {
+          runId: "run_persist_turn_1",
+          currentDate: "2026-09-15",
+          mode: "send",
+          message: {
+            id: "u-persist-1",
+            role: "user",
+            parts: [{ type: "text", text: "Log two boiled eggs" }],
+          },
+        },
+      });
+      assert.equal(turn1.statusCode, 200);
+
+      const state1 = await invokeHandler(aiChatHandler, {
+        method: "GET",
+        headers: { cookie },
+      });
+      assert.equal(state1.statusCode, 200);
+      const s1 = state1.json<{
+        messages: Array<{ id: string; role: string; parts: Array<{ type: string; text?: string }> }>;
+        activeRun: unknown;
+      }>();
+      assert.equal(s1.activeRun, null);
+      assert.equal(s1.messages.length, 2);
+      assert.equal(s1.messages[0].id, "u-persist-1");
+      assert.equal(s1.messages[0].role, "user");
+      assert.equal(s1.messages[1].id, "run-run_persist_turn_1");
+      assert.equal(s1.messages[1].role, "assistant");
+
+      // Turn 2 sends ONLY the single new user message; server supplies Turn 1 context
+      const turn2 = await invokeHandler(aiChatHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: {
+          runId: "run_persist_turn_2",
+          currentDate: "2026-09-15",
+          mode: "send",
+          message: {
+            id: "u-persist-2",
+            role: "user",
+            parts: [{ type: "text", text: "How much protein was that?" }],
+          },
+        },
+      });
+      assert.equal(turn2.statusCode, 200);
+
+      const secondTurnBody = capturedBodies[2] ?? "";
+      assert.ok(secondTurnBody.includes("Log two boiled eggs"));
+      assert.ok(secondTurnBody.includes("How much protein was that?"));
+
+      const state2 = await invokeHandler(aiChatHandler, {
+        method: "GET",
+        headers: { cookie },
+      });
+      assert.equal(state2.statusCode, 200);
+      const s2 = state2.json<{ messages: Array<{ id: string; role: string }> }>();
+      assert.deepEqual(
+        s2.messages.map((m) => [m.id, m.role]),
+        [
+          ["u-persist-1", "user"],
+          ["run-run_persist_turn_1", "assistant"],
+          ["u-persist-2", "user"],
+          ["run-run_persist_turn_2", "assistant"],
+        ],
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("extends sent photo TTL to 30 days, serves GET /api/ai/attachments with user isolation, and cascades on DELETE /api/ai/chat", async () => {
+    await invokeHandler(aiSettingsHandler, {
+      method: "PUT",
+      headers: { cookie },
+      body: {
+        provider: "gemini",
+        model: "gemini-4-hydrogen",
+        apiKey: "AIzaSyPhotoPersistKey",
+      },
+    });
+
+    const pngBase64 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=",
+      "base64",
+    ).toString("base64");
+
+    const staged = await invokeHandler(aiAttachmentsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { mediaType: "image/png", dataBase64: pngBase64, filename: "meal.png" },
+    });
+    assert.equal(staged.statusCode, 201);
+    const { id: attId } = staged.json<{ id: string }>();
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: { role: "model", parts: [{ text: "Saved photo turn." }] },
+              finishReason: "STOP",
+            },
+          ],
+        })}\n\n`,
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      )) as typeof fetch;
+
+    try {
+      const chatRes = await invokeHandler(aiChatHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: {
+          runId: "run_photo_persist_1",
+          currentDate: "2026-09-15",
+          mode: "send",
+          message: {
+            id: "u-photo-1",
+            role: "user",
+            parts: [
+              { type: "file", mediaType: "image/png", filename: "meal.png", url: `attachment://${attId}` },
+              { type: "text", text: "What is this meal?" },
+            ],
+          },
+        },
+      });
+      assert.equal(chatRes.statusCode, 200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const attRow = await db
+      .selectFrom("ai_attachment")
+      .select(["expires_at"])
+      .where("id", "=", attId)
+      .executeTakeFirstOrThrow();
+    const ttlDays = (Date.parse(attRow.expires_at) - Date.now()) / (24 * 60 * 60 * 1000);
+    assert.ok(ttlDays > 25, `expected TTL > 25 days, got ${ttlDays}`);
+
+    const getOwner = await invokeHandler(aiAttachmentsHandler, {
       method: "GET",
       headers: { cookie },
-      query: { id: cancelRunId },
+      query: { id: attId },
     });
-    assert.equal(getRes.statusCode, 200);
-    assert.equal(getRes.json<{ run: { status: string } }>().run.status, "aborted");
+    assert.equal(getOwner.statusCode, 200);
+    assert.equal(getOwner.headers["content-type"], "image/png");
+    assert.equal(getOwner.headers["x-content-type-options"], "nosniff");
+    assert.deepEqual(getOwner.rawBody, Buffer.from(pngBase64, "base64"));
+
+    const otherUser = await createTestUser("other-photo-user@example.com", "password123");
+    const getOther = await invokeHandler(aiAttachmentsHandler, {
+      method: "GET",
+      headers: { cookie: otherUser.cookie },
+      query: { id: attId },
+    });
+    assert.equal(getOther.statusCode, 404);
+
+    const cleared = await invokeHandler(aiChatHandler, {
+      method: "DELETE",
+      headers: { cookie },
+    });
+    assert.equal(cleared.statusCode, 200);
+
+    const afterClearState = await invokeHandler(aiChatHandler, {
+      method: "GET",
+      headers: { cookie },
+    });
+    assert.deepEqual(afterClearState.json<{ messages: unknown[]; activeRun: unknown; latestRun: unknown }>(), {
+      messages: [],
+      activeRun: null,
+      latestRun: null,
+    });
+
+    const getAfterClear = await invokeHandler(aiAttachmentsHandler, {
+      method: "GET",
+      headers: { cookie },
+      query: { id: attId },
+    });
+    assert.equal(getAfterClear.statusCode, 404);
+  });
+
+  it("supports server-backed mode=regenerate with persisted photos without duplicating user message", async () => {
+    await invokeHandler(aiSettingsHandler, {
+      method: "PUT",
+      headers: { cookie },
+      body: {
+        provider: "gemini",
+        model: "gemini-4-hydrogen",
+        apiKey: "AIzaSyRegenKey",
+      },
+    });
+
+    const pngBase64 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=",
+      "base64",
+    ).toString("base64");
+
+    const staged = await invokeHandler(aiAttachmentsHandler, {
+      method: "POST",
+      headers: { cookie },
+      body: { mediaType: "image/png", dataBase64: pngBase64, filename: "regen.png" },
+    });
+    const { id: attId } = staged.json<{ id: string }>();
+
+    const originalFetch = globalThis.fetch;
+    let attempt = 0;
+    let sawImageOnRegen = false;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      attempt += 1;
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      if (attempt === 2 && bodyStr.includes(pngBase64)) {
+        sawImageOnRegen = true;
+      }
+      return new Response(
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ text: attempt === 1 ? "First answer." : "Regenerated answer." }],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        })}\n\n`,
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const initial = await invokeHandler(aiChatHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: {
+          runId: "run_regen_initial_1",
+          currentDate: "2026-09-15",
+          mode: "send",
+          message: {
+            id: "u-regen-1",
+            role: "user",
+            parts: [
+              { type: "file", mediaType: "image/png", filename: "regen.png", url: `attachment://${attId}` },
+              { type: "text", text: "Analyze label" },
+            ],
+          },
+        },
+      });
+      assert.equal(initial.statusCode, 200);
+
+      const regen = await invokeHandler(aiChatHandler, {
+        method: "POST",
+        headers: { cookie },
+        body: {
+          runId: "run_regen_retry_2",
+          currentDate: "2026-09-15",
+          mode: "regenerate",
+        },
+      });
+      assert.equal(regen.statusCode, 200);
+      assert.equal(sawImageOnRegen, true);
+
+      const state = await invokeHandler(aiChatHandler, {
+        method: "GET",
+        headers: { cookie },
+      });
+      const data = state.json<{
+        messages: Array<{ id: string; role: string; parts: Array<{ type: string; text?: string }> }>;
+      }>();
+      assert.equal(data.messages.length, 2);
+      assert.equal(data.messages[0].id, "u-regen-1");
+      assert.equal(data.messages[1].id, "run-run_regen_retry_2");
+      const textPart = data.messages[1].parts.find((p) => p.type === "text");
+      assert.equal(textPart?.text, "Regenerated answer.");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("auto-finalizes stale crashed running runs during GET /api/ai/chat", async () => {
+    const staleRunId = "run_stale_crash_01";
+    await startOrLookupRun(userId, {
+      runId: staleRunId,
+      currentDate: "2026-09-15",
+      messages: [],
+    });
+    const staleIso = new Date(Date.now() - 120_000).toISOString();
+    await db
+      .updateTable("ai_chat_run")
+      .set({ updated_at: staleIso })
+      .where("id", "=", staleRunId)
+      .execute();
+
+    const stateRes = await invokeHandler(aiChatHandler, {
+      method: "GET",
+      headers: { cookie },
+    });
+    assert.equal(stateRes.statusCode, 200);
+    const data = stateRes.json<{
+      activeRun: unknown;
+      latestRun: { id: string; status: string; error: string | null } | null;
+    }>();
+    assert.equal(data.activeRun, null);
+    assert.equal(data.latestRun?.id, staleRunId);
+    assert.equal(data.latestRun?.status, "error");
+    assert.ok(data.latestRun?.error);
   });
 });

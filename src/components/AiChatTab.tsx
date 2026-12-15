@@ -23,18 +23,21 @@ import { useStickToBottom } from "use-stick-to-bottom";
 import {
   clearAiVault,
   loadAiVault,
-  saveAiVaultActiveRun,
   saveAiVaultDraft,
-  saveAiVaultMessages,
+  saveAiVaultPendingMessage,
   type LocalDraftAttachment,
-  type PersistedAiRun,
+  type PendingOfflineMessage,
 } from "@/lib/ai-media-store";
 import {
   getMutatedFlagsForTools,
   PROVIDER_LABELS,
   type AiMutatedFlags,
 } from "@/lib/ai-models";
-import { api, type AiSettingsResponse, type NetworkError } from "@/lib/api-client";
+import {
+  api,
+  type AiRunResponse,
+  type AiSettingsResponse,
+} from "@/lib/api-client";
 import {
   blobToBase64,
   compressImagesSequentially,
@@ -120,8 +123,17 @@ function makeClientId(): string {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+// Only clears local IndexedDB drafts/offline queue on logout; server chat stays saved for the user.
 export function clearAiChatHistory(userId?: string): void {
   void clearAiVault(userId);
+}
+
+function resolveAttachmentDisplayUrl(url: string): string {
+  if (url.startsWith("attachment://")) {
+    const id = url.slice("attachment://".length);
+    return `/api/ai/attachments?id=${encodeURIComponent(id)}`;
+  }
+  return url;
 }
 
 function summarizeToolOutput(output: unknown): string {
@@ -152,36 +164,20 @@ function formatChatError(err: Error | undefined): string | null {
   return msg;
 }
 
-function buildSlimPayloadMessages(
-  history: UIMessage[],
-  latestUserMessage: UIMessage,
-  latestPayloadParts: UIMessage["parts"],
-): UIMessage[] {
-  const previousTurns = history
-    .slice(-19)
-    .map((m) => ({
-      ...m,
-      // Never resend historical image blobs on subsequent turns (stays tiny under 6 MB cap).
-      parts: m.parts.filter((p) => p.type !== "file"),
-    }))
-    .filter((m) => m.parts.length > 0);
+type PendingRequestBody =
+  | {
+      runId: string;
+      currentDate: string;
+      mode: "send";
+      message: UIMessage;
+    }
+  | {
+      runId: string;
+      currentDate: string;
+      mode: "regenerate";
+    };
 
-  return [
-    ...previousTurns,
-    {
-      ...latestUserMessage,
-      parts: latestPayloadParts,
-    },
-  ];
-}
-
-type PendingChatPayload = {
-  runId: string;
-  currentDate: string;
-  messages: UIMessage[];
-};
-
-const pendingChatPayloads = new Map<string, PendingChatPayload>();
+const pendingChatPayloads = new Map<string, PendingRequestBody>();
 
 function createAiChatTransport(instanceKey: string) {
   return new DefaultChatTransport({
@@ -193,30 +189,14 @@ function createAiChatTransport(instanceKey: string) {
         return { body: queued };
       }
       const b = (body ?? {}) as Record<string, unknown>;
-      const slim = outgoing.slice(-20).map((m, idx, arr) => {
-        if (idx < arr.length - 1) {
-          return { ...m, parts: m.parts.filter((p) => p.type !== "file") };
-        }
-        return m;
-      });
       return {
         body: {
           ...b,
-          messages: slim,
+          messages: outgoing.slice(-20),
         },
       };
     },
   });
-}
-
-function mergeAssistantResponse(prev: UIMessage[], assistantMsg: UIMessage): UIMessage[] {
-  const idx = prev.findIndex((m) => m.id === assistantMsg.id);
-  if (idx >= 0) {
-    const next = [...prev];
-    next[idx] = assistantMsg;
-    return next;
-  }
-  return [...prev, assistantMsg];
 }
 
 export default function AiChatTab({
@@ -240,15 +220,20 @@ export default function AiChatTab({
   const [settings, setSettings] = useState<AiSettingsResponse | null>(null);
   const [loadedSettingsKey, setLoadedSettingsKey] = useState<string | null>(null);
   const [loadedVaultUserId, setLoadedVaultUserId] = useState<string | null>(null);
+  const [loadedChatUserId, setLoadedChatUserId] = useState<string | null>(null);
   const settingsKey = userId || "__anon__";
   const loadingSettings = loadedSettingsKey !== settingsKey;
   const vaultReady = !userId || loadedVaultUserId === userId;
+  const loadingChat = Boolean(userId) && loadedChatUserId !== userId;
+
   const [input, setInput] = useState("");
   const [draftAttachments, setDraftAttachments] = useState<LocalDraftAttachment[]>([]);
   const [compressingCount, setCompressingCount] = useState(0);
-  const [activeRun, setActiveRun] = useState<PersistedAiRun | null>(null);
+  const [serverActiveRun, setServerActiveRun] = useState<AiRunResponse | null>(null);
+  const [pendingOffline, setPendingOffline] = useState<PendingOfflineMessage | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [failedImageUrls, setFailedImageUrls] = useState<Record<string, true>>({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -256,11 +241,17 @@ export default function AiChatTab({
   const onBusyChangeRef = useRef(onBusyChange);
   const onBackgroundCompleteRef = useRef(onBackgroundComplete);
   const isVisibleRef = useRef(isVisible);
-  const activeRunRef = useRef<PersistedAiRun | null>(null);
+  const serverActiveRunRef = useRef<AiRunResponse | null>(null);
+  const pendingOfflineRef = useRef<PendingOfflineMessage | null>(null);
   const draftAttachmentsRef = useRef<LocalDraftAttachment[]>([]);
   const inputRef = useRef(input);
   const uploadingIdsRef = useRef(new Set<string>());
-  const reconcilingRef = useRef(false);
+  const dispatchingOfflineRef = useRef(false);
+  const syncingRef = useRef(false);
+  const syncEpochRef = useRef(0);
+  const knownInFlightRunIdRef = useRef<string | null>(null);
+  const lastHandledRunIdRef = useRef<string | null>(null);
+  const isStreamBusyRef = useRef(false);
   const mountedUserRef = useRef(userId);
 
   useEffect(() => {
@@ -276,8 +267,11 @@ export default function AiChatTab({
     isVisibleRef.current = isVisible;
   }, [isVisible]);
   useEffect(() => {
-    activeRunRef.current = activeRun;
-  }, [activeRun]);
+    serverActiveRunRef.current = serverActiveRun;
+  }, [serverActiveRun]);
+  useEffect(() => {
+    pendingOfflineRef.current = pendingOffline;
+  }, [pendingOffline]);
   useEffect(() => {
     draftAttachmentsRef.current = draftAttachments;
   }, [draftAttachments]);
@@ -310,13 +304,14 @@ export default function AiChatTab({
     id: userId ? `rationd-chat-${userId}` : "rationd-chat",
     transport,
     onFinish: ({ message }) => {
-      const currentRun = activeRunRef.current;
-      activeRunRef.current = null;
-      setActiveRun(null);
-      setReconnecting(false);
-      if (mountedUserRef.current) {
-        void saveAiVaultActiveRun(mountedUserRef.current, null);
+      const finishedRunId = knownInFlightRunIdRef.current;
+      if (finishedRunId) {
+        lastHandledRunIdRef.current = finishedRunId;
       }
+      knownInFlightRunIdRef.current = null;
+      serverActiveRunRef.current = null;
+      setServerActiveRun(null);
+      setReconnecting(false);
 
       const succeededTools: string[] = [];
       for (const part of message.parts) {
@@ -330,24 +325,31 @@ export default function AiChatTab({
           onMutatedRef.current(flags);
         }
       }
-      if (!isVisibleRef.current && currentRun) {
+      if (!isVisibleRef.current && finishedRunId) {
         onBackgroundCompleteRef.current?.("AI finished processing your request");
       }
+      // Align client state quietly with canonical server rows.
+      setTimeout(() => {
+        if (!isStreamBusyRef.current) {
+          void syncFromServerRef.current({});
+        }
+      }, 150);
     },
     onError: () => {
-      // Do not discard activeRunRef — PWA suspension or network blip drops the SSE connection
-      // while the detached server continues running! Trigger reconciliation automatically.
-      const currentRun = activeRunRef.current;
-      if (currentRun) {
-        setTimeout(() => {
-          void reconcileActiveRunRef.current();
-        }, 600);
-      }
+      // Do not discard knownInFlightRunIdRef — PWA suspension drops the SSE socket while
+      // the server continues running! Reconcile directly against GET /api/ai/chat.
+      setTimeout(() => {
+        void syncFromServerRef.current({ forceSnap: true });
+      }, 600);
     },
   });
 
   const isStreamBusy = status === "submitted" || status === "streaming";
-  const isBusy = isStreamBusy || Boolean(activeRun) || reconnecting;
+  useEffect(() => {
+    isStreamBusyRef.current = isStreamBusy;
+  }, [isStreamBusy]);
+
+  const isBusy = isStreamBusy || Boolean(serverActiveRun) || reconnecting;
 
   useEffect(() => {
     onBusyChangeRef.current?.(isBusy);
@@ -422,134 +424,226 @@ export default function AiChatTab({
     }
   }, [stageSingleAttachment]);
 
-  // ── Dispatch Run Helper ────────────────────────────────────────────────
-  const dispatchRun = useCallback(
-    async (run: PersistedAiRun) => {
-      activeRunRef.current = run;
-      setActiveRun(run);
-      if (mountedUserRef.current) {
-        await saveAiVaultActiveRun(mountedUserRef.current, run);
-      }
+  // ── Dispatch Queued Offline Message Once Reconnected ─────────────────
+  const dispatchOfflineMessage = useCallback(
+    async (offlineMsg: PendingOfflineMessage) => {
+      if (dispatchingOfflineRef.current) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (!mountedUserRef.current) return;
 
-      const lastUserMsg = [...run.payloadMessages].reverse().find((m) => m.role === "user");
-      if (!lastUserMsg) return;
+      dispatchingOfflineRef.current = true;
+      try {
+        const updatedAttachments: LocalDraftAttachment[] = [];
+        let allStaged = true;
 
-      clearError();
-      setLocalError(null);
-      pendingChatPayloads.set(instanceKey, {
-        runId: run.runId,
-        currentDate: run.currentDate,
-        messages: run.payloadMessages,
-      });
-      await sendMessage(
-        {
-          id: lastUserMsg.id,
+        for (const att of offlineMsg.attachments) {
+          if (att.status === "staged" && att.serverId) {
+            updatedAttachments.push(att);
+            continue;
+          }
+          try {
+            const base64 = await blobToBase64(att.blob);
+            const staged = await api.stageAiAttachment({
+              mediaType: att.mediaType,
+              dataBase64: base64,
+              filename: att.filename,
+            });
+            updatedAttachments.push({
+              ...att,
+              status: "staged",
+              serverId: staged.id,
+              error: undefined,
+            });
+          } catch {
+            allStaged = false;
+            updatedAttachments.push(att);
+          }
+        }
+
+        if (!allStaged) {
+          const updatedPending = { ...offlineMsg, attachments: updatedAttachments };
+          pendingOfflineRef.current = updatedPending;
+          setPendingOffline(updatedPending);
+          if (mountedUserRef.current) {
+            await saveAiVaultPendingMessage(mountedUserRef.current, updatedPending);
+          }
+          setLocalError("Waiting to upload queued photo — will retry automatically.");
+          return;
+        }
+
+        const parts: UIMessage["parts"] = [];
+        if (offlineMsg.text) {
+          parts.push({ type: "text", text: offlineMsg.text });
+        }
+        for (const att of updatedAttachments) {
+          if (att.serverId) {
+            parts.push({
+              type: "file",
+              mediaType: att.mediaType,
+              url: `attachment://${att.serverId}`,
+              filename: att.filename,
+            });
+          }
+        }
+        if (parts.length === 0) return;
+
+        const userMsg: UIMessage = {
+          id: offlineMsg.userMessageId,
           role: "user",
-          parts: lastUserMsg.parts,
-        },
-        {
-          body: {
-            runId: run.runId,
-            currentDate: run.currentDate,
-            messages: run.payloadMessages,
-          },
-        },
-      );
+          parts,
+        };
+
+        syncEpochRef.current += 1;
+        pendingOfflineRef.current = null;
+        setPendingOffline(null);
+        if (mountedUserRef.current) {
+          await saveAiVaultPendingMessage(mountedUserRef.current, null);
+        }
+
+        clearError();
+        setLocalError(null);
+        knownInFlightRunIdRef.current = offlineMsg.runId;
+
+        const reqBody: PendingRequestBody = {
+          runId: offlineMsg.runId,
+          currentDate: offlineMsg.currentDate,
+          mode: "send",
+          message: userMsg,
+        };
+        pendingChatPayloads.set(instanceKey, reqBody);
+        await sendMessage(userMsg, { body: reqBody });
+      } finally {
+        dispatchingOfflineRef.current = false;
+      }
     },
     [clearError, instanceKey, sendMessage],
   );
 
-  // ── Reconcile Detached / Backgrounded Runs ────────────────────────────
-  const reconcileActiveRun = useCallback(async () => {
-    if (reconcilingRef.current) return;
-    const current = activeRunRef.current;
-    if (!current) {
-      void retryPendingUploads();
-      return;
-    }
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      return;
-    }
+  // ── Canonical Server Sync (Initial Load, Polling, & Wake Recovery) ────
+  const syncFromServer = useCallback(
+    async ({ isInitial = false, forceSnap = false }: { isInitial?: boolean; forceSnap?: boolean }) => {
+      const activeUserId = mountedUserRef.current;
+      if (!activeUserId) return;
+      if (syncingRef.current && !isInitial) return;
 
-    reconcilingRef.current = true;
-    try {
-      await retryPendingUploads();
+      syncingRef.current = true;
+      const myEpoch = syncEpochRef.current;
+      let triggeredOfflineDispatch = false;
 
-      if (current.status === "queued") {
-        // Dispatched while offline — re-send now that we are back online.
-        const updatedRun: PersistedAiRun = { ...current, status: "sending" };
-        await dispatchRun(updatedRun);
-        return;
+      try {
+        await retryPendingUploads();
+
+        if (
+          pendingOfflineRef.current &&
+          (typeof navigator === "undefined" || navigator.onLine !== false)
+        ) {
+          const queued = pendingOfflineRef.current;
+          triggeredOfflineDispatch = true;
+          syncingRef.current = false;
+          await dispatchOfflineMessage(queued);
+          return;
+        }
+
+        const state = await api.getAiChat();
+        if (mountedUserRef.current !== activeUserId || myEpoch !== syncEpochRef.current) {
+          return;
+        }
+
+        if (isInitial) {
+          setMessages(state.messages as unknown as UIMessage[]);
+          serverActiveRunRef.current = state.activeRun;
+          setServerActiveRun(state.activeRun);
+          setLocalError(null);
+          setFailedImageUrls({});
+          if (state.activeRun) {
+            knownInFlightRunIdRef.current = state.activeRun.id;
+            setReconnecting(true);
+          } else {
+            setReconnecting(false);
+            if (state.latestRun) {
+              lastHandledRunIdRef.current = state.latestRun.id;
+            }
+          }
+          return;
+        }
+
+        const streamWasBusy = isStreamBusyRef.current;
+        if (forceSnap && streamWasBusy && !state.activeRun) {
+          void stop();
+        }
+
+        const canApplyServerState = !streamWasBusy || (forceSnap && !state.activeRun);
+        if (!canApplyServerState) {
+          return;
+        }
+
+        const prevActive = serverActiveRunRef.current;
+        setMessages(state.messages as unknown as UIMessage[]);
+        serverActiveRunRef.current = state.activeRun;
+        setServerActiveRun(state.activeRun);
+        setReconnecting(Boolean(state.activeRun));
+
+        if (state.activeRun) {
+          knownInFlightRunIdRef.current = state.activeRun.id;
+          clearError();
+          setLocalError(null);
+          return;
+        }
+
+        const lr = state.latestRun;
+        const wasInFlight = Boolean(
+          lr && (knownInFlightRunIdRef.current === lr.id || prevActive?.id === lr.id),
+        );
+
+        if (lr && lr.id !== lastHandledRunIdRef.current) {
+          lastHandledRunIdRef.current = lr.id;
+          if (knownInFlightRunIdRef.current === lr.id) {
+            knownInFlightRunIdRef.current = null;
+          }
+
+          if (lr.status === "completed") {
+            clearError();
+            setLocalError(null);
+          } else if (lr.status === "error" && wasInFlight) {
+            clearError();
+            setLocalError(lr.error || "AI request failed");
+          } else if (lr.status === "aborted" && wasInFlight) {
+            clearError();
+          }
+
+          if (
+            wasInFlight &&
+            (lr.mutated.food || lr.mutated.workout || lr.mutated.goals || lr.mutated.weight)
+          ) {
+            onMutatedRef.current(lr.mutated);
+          }
+          if (wasInFlight && !isVisibleRef.current && lr.status === "completed") {
+            onBackgroundCompleteRef.current?.("AI finished processing your request");
+          }
+        }
+      } catch {
+        // Offline or transient error: leave UI intact and retry on next wake/poll.
+      } finally {
+        if (!triggeredOfflineDispatch) {
+          syncingRef.current = false;
+        }
       }
+    },
+    [clearError, dispatchOfflineMessage, retryPendingUploads, setMessages, stop],
+  );
 
-      setReconnecting(true);
-      const { run } = await api.getAiRun(current.runId);
-
-      if (run.responseMessage) {
-        const msg = run.responseMessage as unknown as UIMessage;
-        setMessages((prev) => mergeAssistantResponse(prev, msg));
-      }
-
-      if (run.status === "completed") {
-        activeRunRef.current = null;
-        setActiveRun(null);
-        setReconnecting(false);
-        clearError();
-        if (mountedUserRef.current) {
-          await saveAiVaultActiveRun(mountedUserRef.current, null);
-        }
-        if (run.mutated.food || run.mutated.workout || run.mutated.goals || run.mutated.weight) {
-          onMutatedRef.current(run.mutated);
-        }
-        if (!isVisibleRef.current) {
-          onBackgroundCompleteRef.current?.("AI finished processing your request");
-        }
-        return;
-      }
-
-      if (run.status === "error" || run.status === "aborted") {
-        activeRunRef.current = null;
-        setActiveRun(null);
-        setReconnecting(false);
-        if (mountedUserRef.current) {
-          await saveAiVaultActiveRun(mountedUserRef.current, null);
-        }
-        if (run.mutated.food || run.mutated.workout || run.mutated.goals || run.mutated.weight) {
-          onMutatedRef.current(run.mutated);
-        }
-        if (run.status === "error") {
-          setLocalError(run.error || "AI request failed");
-        }
-        return;
-      }
-
-      // Still running on server — stay in reconnecting state until next poll tick.
-      activeRunRef.current = { ...current, status: "running" };
-      setActiveRun({ ...current, status: "running" });
-    } catch (err) {
-      const netErr = err as NetworkError | undefined;
-      if (netErr?.status === 404 && Date.now() - current.startedAt < 90_000) {
-        // Client lost connection before the POST reached the server: safely re-dispatch same runId!
-        setReconnecting(false);
-        try {
-          await dispatchRun({ ...current, status: "sending" });
-        } catch {
-          // Leave activeRun persisted for next wake
-        }
-      }
-    } finally {
-      reconcilingRef.current = false;
-    }
-  }, [clearError, dispatchRun, retryPendingUploads, setMessages]);
-
-  const reconcileActiveRunRef = useRef(reconcileActiveRun);
+  const syncFromServerRef = useRef(syncFromServer);
   useEffect(() => {
-    reconcileActiveRunRef.current = reconcileActiveRun;
-  }, [reconcileActiveRun]);
+    syncFromServerRef.current = syncFromServer;
+  }, [syncFromServer]);
 
-  // Load AI settings + hydrate IndexedDB vault on mount / userId change
+  // Initial hydrate: settings + local drafts/offline queue + canonical server chat
   useEffect(() => {
     let cancelled = false;
+    syncEpochRef.current += 1;
+    knownInFlightRunIdRef.current = null;
+    lastHandledRunIdRef.current = null;
+    serverActiveRunRef.current = null;
 
     api
       .getAiSettings()
@@ -562,15 +656,10 @@ export default function AiChatTab({
       });
 
     if (userId) {
-      loadAiVault(userId)
-        .then(async (vault) => {
+      Promise.all([
+        loadAiVault(userId).then((vault) => {
           if (cancelled) return;
-          if (vault.messages.length > 0) {
-            setMessages(vault.messages);
-          }
-          if (vault.draftText) {
-            setInput(vault.draftText);
-          }
+          setInput(vault.draftText || "");
           if (vault.draftAttachments.length > 0) {
             setDraftAttachments(vault.draftAttachments);
             for (const att of vault.draftAttachments) {
@@ -578,39 +667,39 @@ export default function AiChatTab({
                 void stageSingleAttachment(att.localId, att);
               }
             }
-          }
-          if (vault.activeRun) {
-            activeRunRef.current = vault.activeRun;
-            setActiveRun(vault.activeRun);
-            void reconcileActiveRunRef.current();
           } else {
-            // Check server for any running run initiated on another tab/reload
-            try {
-              const { runs } = await api.listAiRuns();
-              if (!cancelled) {
-                const running = runs.find((r) => r.status === "running");
-                if (running) {
-                  const recovered: PersistedAiRun = {
-                    runId: running.id,
-                    userMessageId: "",
-                    currentDate: running.currentDate ?? date,
-                    status: "running",
-                    startedAt: Date.parse(running.createdAt) || Date.now(),
-                    payloadMessages: [],
-                  };
-                  activeRunRef.current = recovered;
-                  setActiveRun(recovered);
-                  void reconcileActiveRunRef.current();
-                }
-              }
-            } catch {
-              // Ignore
-            }
+            setDraftAttachments([]);
           }
-        })
+          if (vault.pendingOfflineMessage) {
+            pendingOfflineRef.current = vault.pendingOfflineMessage;
+            setPendingOffline(vault.pendingOfflineMessage);
+          } else {
+            pendingOfflineRef.current = null;
+            setPendingOffline(null);
+          }
+        }),
+        syncFromServerRef.current({ isInitial: true }),
+      ])
+        .catch(() => {})
         .finally(() => {
-          if (!cancelled) setLoadedVaultUserId(userId);
+          if (!cancelled) {
+            setLoadedVaultUserId(userId);
+            setLoadedChatUserId(userId);
+          }
         });
+    } else {
+      pendingOfflineRef.current = null;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setServerActiveRun(null);
+        setReconnecting(false);
+        setLocalError(null);
+        setFailedImageUrls({});
+        setMessages([]);
+        setInput("");
+        setDraftAttachments([]);
+        setPendingOffline(null);
+      });
     }
 
     return () => {
@@ -619,13 +708,14 @@ export default function AiChatTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
 
-  // Persist messages to IndexedDB whenever they settle
+  // Trigger offline queue flush as soon as vault is ready and online
   useEffect(() => {
-    if (!userId || !vaultReady) return;
-    void saveAiVaultMessages(userId, messages);
-  }, [messages, userId, vaultReady]);
+    if (!userId || !vaultReady || !pendingOffline) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    void dispatchOfflineMessage(pendingOffline);
+  }, [dispatchOfflineMessage, pendingOffline, userId, vaultReady]);
 
-  // Persist draft text & attachments
+  // Persist draft text & attachments in serialized IndexedDB vault
   useEffect(() => {
     if (!userId || !vaultReady) return;
     const t = setTimeout(() => {
@@ -634,35 +724,35 @@ export default function AiChatTab({
     return () => clearTimeout(t);
   }, [draftAttachments, input, userId, vaultReady]);
 
-  // Poll while an active detached run is reconnecting
+  // Poll while an active detached run is finishing on the server
   useEffect(() => {
-    if (!activeRun || isStreamBusy) return;
+    if (!serverActiveRun || isStreamBusy) return;
     const interval = setInterval(() => {
-      void reconcileActiveRunRef.current();
+      void syncFromServerRef.current({});
     }, 1600);
     return () => clearInterval(interval);
-  }, [activeRun, isStreamBusy]);
+  }, [serverActiveRun, isStreamBusy]);
 
   // Wake reconciliation: visibilitychange, pageshow, focus, online
   useEffect(() => {
     let wakeTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleWakeReconcile = () => {
+    const scheduleWakeSync = () => {
       if (wakeTimer) clearTimeout(wakeTimer);
       wakeTimer = setTimeout(() => {
-        void reconcileActiveRunRef.current();
+        void syncFromServerRef.current({ forceSnap: true });
       }, 250);
     };
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        scheduleWakeReconcile();
+        scheduleWakeSync();
       } else if (userId && vaultReady) {
         void saveAiVaultDraft(userId, inputRef.current, draftAttachmentsRef.current);
       }
     };
-    const onPageShow = () => scheduleWakeReconcile();
-    const onFocus = () => scheduleWakeReconcile();
-    const onOnline = () => scheduleWakeReconcile();
+    const onPageShow = () => scheduleWakeSync();
+    const onFocus = () => scheduleWakeSync();
+    const onOnline = () => scheduleWakeSync();
 
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onPageShow);
@@ -746,15 +836,42 @@ export default function AiChatTab({
   }, []);
 
   const submitMessage = useCallback(async () => {
-    if (isBusy || compressingCount > 0) return;
+    if (isBusy || compressingCount > 0 || Boolean(pendingOfflineRef.current)) return;
     const trimmed = inputRef.current.trim();
     const currentAttachments = draftAttachmentsRef.current;
     if (!trimmed && currentAttachments.length === 0) return;
 
     setLocalError(null);
     clearError();
+    syncEpochRef.current += 1;
 
-    // Ensure every attachment has a staged server ID before building payload
+    const runId = makeClientId();
+    const userMsgId = makeClientId();
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      const offlineMsg: PendingOfflineMessage = {
+        runId,
+        userMessageId: userMsgId,
+        currentDate: date,
+        text: trimmed,
+        attachments: currentAttachments,
+        createdAt: Date.now(),
+      };
+      pendingOfflineRef.current = offlineMsg;
+      setPendingOffline(offlineMsg);
+      if (mountedUserRef.current) {
+        await saveAiVaultPendingMessage(mountedUserRef.current, offlineMsg);
+        await saveAiVaultDraft(mountedUserRef.current, "", []);
+      }
+      setInput("");
+      setDraftAttachments([]);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      setLocalError("Offline — request queued and will send automatically when reconnected.");
+      void scrollToBottom();
+      return;
+    }
+
+    // Ensure every attachment has a staged server ID before sending
     const stagedIds: string[] = [];
     for (const att of currentAttachments) {
       if (att.status === "staged" && att.serverId) {
@@ -767,28 +884,19 @@ export default function AiChatTab({
       }
     }
 
-    const stillMissing = stagedIds.length < currentAttachments.length;
+    if (stagedIds.length < currentAttachments.length) {
+      setLocalError("One or more photos failed to stage. Tap Retry on the photo or try again.");
+      return;
+    }
 
-    const runId = makeClientId();
-    const userMsgId = makeClientId();
-
-    const displayParts: UIMessage["parts"] = [];
-    const payloadParts: UIMessage["parts"] = [];
-
+    const parts: UIMessage["parts"] = [];
     if (trimmed) {
-      displayParts.push({ type: "text", text: trimmed });
-      payloadParts.push({ type: "text", text: trimmed });
+      parts.push({ type: "text", text: trimmed });
     }
     currentAttachments.forEach((att, idx) => {
-      displayParts.push({
-        type: "file",
-        mediaType: att.mediaType,
-        url: att.previewUrl,
-        filename: att.filename,
-      });
       const sid = att.serverId ?? stagedIds[idx];
       if (sid) {
-        payloadParts.push({
+        parts.push({
           type: "file",
           mediaType: att.mediaType,
           url: `attachment://${sid}`,
@@ -797,36 +905,13 @@ export default function AiChatTab({
       }
     });
 
-    if (stillMissing && typeof navigator !== "undefined" && navigator.onLine === false) {
-      setLocalError("Offline — photo and message saved in draft. Will send when back online.");
-      return;
-    }
-    if (stillMissing) {
-      setLocalError("One or more photos failed to stage. Tap Retry on the photo or try again.");
-      return;
-    }
-
-    const userDisplayMessage: UIMessage = {
+    const userMsg: UIMessage = {
       id: userMsgId,
       role: "user",
-      parts: displayParts,
-    };
-    const payloadMessages = buildSlimPayloadMessages(messages, userDisplayMessage, payloadParts);
-
-    const runRecord: PersistedAiRun = {
-      runId,
-      userMessageId: userMsgId,
-      currentDate: date,
-      status: typeof navigator !== "undefined" && navigator.onLine === false ? "queued" : "sending",
-      startedAt: Date.now(),
-      payloadMessages,
+      parts,
     };
 
-    // Persist activeRun + clear draft atomically in IndexedDB before clearing composer UI
-    activeRunRef.current = runRecord;
-    setActiveRun(runRecord);
     if (mountedUserRef.current) {
-      await saveAiVaultActiveRun(mountedUserRef.current, runRecord);
       await saveAiVaultDraft(mountedUserRef.current, "", []);
     }
 
@@ -834,32 +919,16 @@ export default function AiChatTab({
     setDraftAttachments([]);
     if (textareaRef.current) textareaRef.current.style.height = "auto";
 
-    if (runRecord.status === "queued") {
-      setMessages((prev) => [...prev, userDisplayMessage]);
-      setLocalError("Offline — request queued and will send automatically when reconnected.");
-      return;
-    }
-
-    pendingChatPayloads.set(instanceKey, {
+    knownInFlightRunIdRef.current = runId;
+    const reqBody: PendingRequestBody = {
       runId,
       currentDate: date,
-      messages: payloadMessages,
-    });
+      mode: "send",
+      message: userMsg,
+    };
+    pendingChatPayloads.set(instanceKey, reqBody);
 
-    void sendMessage(
-      {
-        id: userMsgId,
-        role: "user",
-        parts: displayParts,
-      },
-      {
-        body: {
-          runId,
-          currentDate: date,
-          messages: payloadMessages,
-        },
-      },
-    );
+    void sendMessage(userMsg, { body: reqBody });
     void scrollToBottom();
   }, [
     clearError,
@@ -867,35 +936,64 @@ export default function AiChatTab({
     date,
     instanceKey,
     isBusy,
-    messages,
     scrollToBottom,
     sendMessage,
-    setMessages,
     stageSingleAttachment,
   ]);
 
+  const handleRetry = useCallback(() => {
+    if (isBusy) return;
+    syncEpochRef.current += 1;
+    const runId = makeClientId();
+    setLocalError(null);
+    clearError();
+    knownInFlightRunIdRef.current = runId;
+    const reqBody: PendingRequestBody = {
+      runId,
+      currentDate: date,
+      mode: "regenerate",
+    };
+    pendingChatPayloads.set(instanceKey, reqBody);
+    void regenerate({ body: reqBody });
+  }, [clearError, date, instanceKey, isBusy, regenerate]);
+
   function handleStop() {
-    const runId = activeRunRef.current?.runId;
+    syncEpochRef.current += 1;
+    const runId = serverActiveRunRef.current?.id || knownInFlightRunIdRef.current;
     void stop();
     if (runId) {
+      lastHandledRunIdRef.current = runId;
       void api.cancelAiRun(runId).catch(() => undefined);
     }
-    activeRunRef.current = null;
-    setActiveRun(null);
+    knownInFlightRunIdRef.current = null;
+    serverActiveRunRef.current = null;
+    setServerActiveRun(null);
     setReconnecting(false);
-    if (userId) {
-      void saveAiVaultActiveRun(userId, null);
-    }
   }
 
-  function clearChat() {
+  async function clearChat() {
+    syncEpochRef.current += 1;
     if (isBusy) handleStop();
+    try {
+      await api.clearAiChat();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Could not clear chat on server");
+      return;
+    }
+    knownInFlightRunIdRef.current = null;
+    lastHandledRunIdRef.current = null;
+    serverActiveRunRef.current = null;
+    pendingOfflineRef.current = null;
+    setServerActiveRun(null);
+    setPendingOffline(null);
+    setReconnecting(false);
     setMessages([]);
     setDraftAttachments([]);
     setInput("");
+    setFailedImageUrls({});
     setLocalError(null);
     clearError();
-    if (userId) clearAiChatHistory(userId);
+    if (userId) void clearAiVault(userId);
   }
 
   function applyQuickPrompt(prompt: string) {
@@ -919,11 +1017,15 @@ export default function AiChatTab({
     );
   const showThinkingIndicator =
     (isBusy && !lastAssistantHasVisibleContent) || reconnecting;
+  const hasAnyContent = messages.length > 0 || Boolean(pendingOffline);
+  const lastUserIndex = messages.reduce((acc, m, idx) => (m.role === "user" ? idx : acc), -1);
 
   return (
     <>
-      {loadingSettings ? (
-        <div className="py-8 text-center text-xs text-ink-faint">Checking AI configuration…</div>
+      {loadingSettings || (settings?.configured && loadingChat) ? (
+        <div className="py-8 text-center text-xs text-ink-faint">
+          {loadingSettings ? "Checking AI configuration…" : "Loading AI chat…"}
+        </div>
       ) : !settings?.configured ? (
         <div className="flex min-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)-8.5rem)] flex-col">
           <div className="mb-4 flex items-center justify-between gap-2 border-b border-line-soft pb-2.5">
@@ -968,10 +1070,10 @@ export default function AiChatTab({
               >
                 {settings.model}
               </span>
-              {messages.length > 0 && (
+              {hasAnyContent && (
                 <button
                   type="button"
-                  onClick={clearChat}
+                  onClick={() => void clearChat()}
                   className="inline-flex items-center gap-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
                   <Trash2 size={12} aria-hidden="true" />
@@ -981,14 +1083,14 @@ export default function AiChatTab({
             </div>
           </div>
 
-          {messages.length === 0 ? (
+          {!hasAnyContent ? (
             <div className="my-auto py-8">
               <div className="mb-1.5 flex items-center gap-2">
                 <Sparkles size={16} className="text-accent" aria-hidden="true" />
                 <h2 className="text-base font-medium text-ink">What did you eat or train?</h2>
               </div>
               <p className="text-sm leading-relaxed text-ink-dim">
-                Log meals by text, snap labels or receipts, or draft today&apos;s workout. Photos and requests stay resilient even if you leave the app.
+                Log meals by text, snap labels or receipts, or draft today&apos;s workout. Chats and photos sync cleanly even if you leave the app.
               </p>
               <div className="mt-5 grid grid-cols-1 gap-2 min-[480px]:grid-cols-2">
                 {QUICK_PROMPTS.map((qp) => (
@@ -1027,25 +1129,56 @@ export default function AiChatTab({
                       const userText = textParts.map((p) => p.text).join("\n").trim();
 
                       return (
-                        <div
-                          key={m.id}
-                          className="ml-auto max-w-[85%] rounded-lg border border-line bg-panel-2 px-3.5 py-2.5 text-sm leading-relaxed text-ink"
-                        >
-                          {fileParts.length > 0 && (
-                            <div className="mb-2 flex flex-wrap gap-2">
-                              {fileParts.map((img, idx) => (
-                                // eslint-disable-next-line @next/next/no-img-element
-                                <img
-                                  key={`${m.id}-img-${idx}`}
-                                  src={img.url}
-                                  alt={`Attachment ${idx + 1}`}
-                                  className="h-20 w-20 rounded object-cover"
-                                  style={{ border: "1px solid var(--line)" }}
-                                />
-                              ))}
+                        <div key={m.id} className="space-y-1">
+                          <div className="ml-auto max-w-[85%] rounded-lg border border-line bg-panel-2 px-3.5 py-2.5 text-sm leading-relaxed text-ink">
+                            {fileParts.length > 0 && (
+                              <div className="mb-2 flex flex-wrap gap-2">
+                                {fileParts.map((img, idx) => {
+                                  const displayUrl = resolveAttachmentDisplayUrl(img.url);
+                                  if (failedImageUrls[displayUrl]) {
+                                    return (
+                                      <span
+                                        key={`${m.id}-img-${idx}`}
+                                        className="inline-flex h-20 w-20 items-center justify-center rounded border border-line-soft bg-panel px-1.5 text-center text-[10px] text-ink-faint"
+                                      >
+                                        Photo expired
+                                      </span>
+                                    );
+                                  }
+                                  return (
+                                    // eslint-disable-next-line @next/next/no-img-element
+                                    <img
+                                      key={`${m.id}-img-${idx}`}
+                                      src={displayUrl}
+                                      alt={`Attachment ${idx + 1}`}
+                                      className="h-20 w-20 rounded object-cover"
+                                      style={{ border: "1px solid var(--line)" }}
+                                      onError={() =>
+                                        setFailedImageUrls((prev) =>
+                                          prev[displayUrl] ? prev : { ...prev, [displayUrl]: true },
+                                        )
+                                      }
+                                    />
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {userText && <div className="whitespace-pre-wrap break-words">{userText}</div>}
+                          </div>
+
+                          {isLast && !isBusy && !pendingOffline && msgIndex === lastUserIndex && (
+                            <div className="flex justify-end pr-0.5">
+                              <button
+                                type="button"
+                                onClick={handleRetry}
+                                className="inline-flex items-center gap-1 text-2xs text-ink-faint transition-colors hover:text-ink"
+                                title="Retry last message"
+                              >
+                                <RotateCcw size={11} aria-hidden="true" />
+                                Retry
+                              </button>
                             </div>
                           )}
-                          {userText && <div className="whitespace-pre-wrap break-words">{userText}</div>}
                         </div>
                       );
                     }
@@ -1101,11 +1234,11 @@ export default function AiChatTab({
                           <ChatMarkdown text={combinedText} isAnimating={isStreamingThis} />
                         )}
 
-                        {isLast && !isBusy && (
+                        {isLast && !isBusy && !pendingOffline && lastUserIndex >= 0 && (
                           <div className="flex items-center gap-2 pt-0.5">
                             <button
                               type="button"
-                              onClick={() => void regenerate({ body: { runId: makeClientId(), currentDate: date } })}
+                              onClick={handleRetry}
                               className="inline-flex items-center gap-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                               title="Regenerate response"
                             >
@@ -1117,6 +1250,31 @@ export default function AiChatTab({
                       </div>
                     );
                   })}
+
+                  {pendingOffline && (
+                    <div className="ml-auto max-w-[85%] rounded-lg border border-dashed border-line bg-panel-2 px-3.5 py-2.5 text-sm leading-relaxed text-ink opacity-85">
+                      {pendingOffline.attachments.length > 0 && (
+                        <div className="mb-2 flex flex-wrap gap-2">
+                          {pendingOffline.attachments.map((att, idx) => (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              key={att.localId || idx}
+                              src={att.previewUrl}
+                              alt={att.filename}
+                              className="h-20 w-20 rounded object-cover"
+                              style={{ border: "1px solid var(--line)" }}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {pendingOffline.text && (
+                        <div className="whitespace-pre-wrap break-words">{pendingOffline.text}</div>
+                      )}
+                      <div className="mt-1.5 text-[10px] uppercase tracking-wider text-ink-faint">
+                        Queued offline — will send when back online
+                      </div>
+                    </div>
+                  )}
 
                   {showThinkingIndicator && (
                     <div className="flex items-center gap-2 py-1 text-xs text-ink-faint">
@@ -1150,10 +1308,10 @@ export default function AiChatTab({
               }}
             >
               <span className="min-w-0 break-words">{displayError}</span>
-              {!isBusy && activeRun && (
+              {!isBusy && serverActiveRun && (
                 <button
                   type="button"
-                  onClick={() => void reconcileActiveRun()}
+                  onClick={() => void syncFromServer({ forceSnap: true })}
                   className="cell-btn shrink-0 underline underline-offset-2"
                 >
                   Sync
@@ -1236,7 +1394,7 @@ export default function AiChatTab({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isBusy || draftAttachments.length >= 4}
+                  disabled={isBusy || draftAttachments.length >= 4 || Boolean(pendingOffline)}
                   aria-label="Attach photo"
                   title="Attach photo (label, receipt, or meal)"
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-dim transition-colors hover:bg-panel-2 hover:text-ink disabled:opacity-40"
@@ -1288,6 +1446,7 @@ export default function AiChatTab({
                     onClick={() => void submitMessage()}
                     disabled={
                       compressingCount > 0 ||
+                      Boolean(pendingOffline) ||
                       (!input.trim() && draftAttachments.length === 0)
                     }
                     aria-label="Send message"

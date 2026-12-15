@@ -1,5 +1,12 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { AiRunError, ALLOWED_ATTACHMENT_MIME, createAttachment, deleteAttachment } from "@/lib/ai-runs";
+import {
+  AiRunError,
+  ALLOWED_ATTACHMENT_MIME,
+  createAttachment,
+  deleteAttachment,
+  getAttachment,
+  RUN_ID_RE,
+} from "@/lib/ai-runs";
 import { checkSameOriginCsrf, getAuthUser } from "@/lib/get-user";
 
 export const config = {
@@ -39,12 +46,40 @@ function parseAttachmentInput(body: Record<string, unknown>): {
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  if (!checkSameOriginCsrf(req, res)) return;
+  if (req.method !== "GET" && !checkSameOriginCsrf(req, res)) return;
 
   const user = await getAuthUser(req, res);
   if (!user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
+  }
+
+  if (req.method === "GET") {
+    try {
+      const id = typeof req.query.id === "string" ? req.query.id.trim() : "";
+      if (!id || !RUN_ID_RE.test(id)) {
+        res.status(422).json({ error: "Valid id query parameter is required" });
+        return;
+      }
+
+      const att = await getAttachment(user.id, id);
+      if (!att || !ALLOWED_ATTACHMENT_MIME.has(att.mediaType)) {
+        res.status(404).json({ error: "Attachment not found or expired" });
+        return;
+      }
+
+      const buf = Buffer.from(att.dataBase64, "base64");
+      res.setHeader("Content-Type", att.mediaType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.setHeader("Content-Length", String(buf.byteLength));
+      res.status(200).send(buf);
+      return;
+    } catch (err) {
+      console.error("Error in ai/attachments GET handler:", err);
+      res.status(500).json({ error: "Internal Server Error" });
+      return;
+    }
   }
 
   if (req.method === "POST") {
@@ -98,6 +133,6 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
   }
 
-  res.setHeader("Allow", ["POST", "DELETE"]);
+  res.setHeader("Allow", ["GET", "POST", "DELETE"]);
   res.status(405).end(`Method ${req.method} Not Allowed`);
 }
