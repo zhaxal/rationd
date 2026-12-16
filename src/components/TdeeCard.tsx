@@ -33,12 +33,46 @@ export default function TdeeCard({ goals, latestWeight, onApply }: Props) {
   const lb = goals.weightUnit === "lb";
   const currentYear = new Date().getFullYear();
 
-  const [sex, setSex] = useState<"male" | "female">(goals.sex ?? "male");
-  const [age, setAge] = useState(goals.birthYear ? String(currentYear - goals.birthYear) : "");
-  const [height, setHeight] = useState(
-    goals.heightCm ? String(lb ? Math.round(goals.heightCm / 2.54) : goals.heightCm) : "",
-  );
-  const [weightInput, setWeightInput] = useState(latestWeight ? String(latestWeight) : "");
+  const sexDefault = goals.sex ?? "male";
+  const ageDefault = goals.birthYear ? String(currentYear - goals.birthYear) : "";
+  const heightDefault = goals.heightCm
+    ? String(lb ? Math.round(goals.heightCm / 2.54) : goals.heightCm)
+    : "";
+  const weightDefault = latestWeight ? String(latestWeight) : "";
+
+  const [sex, setSex] = useState<"male" | "female">(sexDefault);
+  const [age, setAge] = useState(ageDefault);
+  const [height, setHeight] = useState(heightDefault);
+  const [weightInput, setWeightInput] = useState(weightDefault);
+
+  // The defaults above are seeded from props (saved goals, latest scale
+  // reading) that can change while this card is open — an AI goal/weight
+  // write or a wake refresh. Follow them only in fields the user hasn't
+  // touched: a field still holding the previous default adopts the new
+  // one, a typed value is never clobbered.
+  const [prevDefaults, setPrevDefaults] = useState({
+    sex: sexDefault,
+    age: ageDefault,
+    height: heightDefault,
+    weight: weightDefault,
+  });
+  if (
+    prevDefaults.sex !== sexDefault ||
+    prevDefaults.age !== ageDefault ||
+    prevDefaults.height !== heightDefault ||
+    prevDefaults.weight !== weightDefault
+  ) {
+    setPrevDefaults({
+      sex: sexDefault,
+      age: ageDefault,
+      height: heightDefault,
+      weight: weightDefault,
+    });
+    if (sex === prevDefaults.sex) setSex(sexDefault);
+    if (age === prevDefaults.age) setAge(ageDefault);
+    if (height === prevDefaults.height) setHeight(heightDefault);
+    if (weightInput === prevDefaults.weight) setWeightInput(weightDefault);
+  }
   const [factor, setFactor] = useState(1.375);
   const [goalDir, setGoalDir] = useState<"lose" | "maintain" | "gain">("maintain");
 

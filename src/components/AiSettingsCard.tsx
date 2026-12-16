@@ -113,6 +113,11 @@ export default function AiSettingsCard() {
       setSavedProvider(saved.provider);
       setSavedBaseUrl(saved.baseUrl ?? "");
       setKeyHint(saved.keyHint);
+      // Show exactly what the server stored (trimmed model, normalized
+      // base URL), not the pre-save form text.
+      setProvider(saved.provider);
+      setModel(saved.model);
+      setBaseUrl(saved.baseUrl ?? "");
       setApiKey("");
       toast("AI provider settings saved");
     } catch (err) {

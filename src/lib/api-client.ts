@@ -1,4 +1,5 @@
 import { type AiProvider } from "./ai-models";
+import { bumpDataVersion } from "./data-version";
 import { type MuscleRegionId } from "./muscle-regions";
 import { type QuantityUnit, type ServingUnit, type WeightUnit } from "./units";
 // Thin fetch wrapper for the browser UI. Relies on the httpOnly auth cookie
@@ -306,28 +307,48 @@ export const api = {
       `/api/products${q ? `?q=${encodeURIComponent(q)}` : ""}`,
       signal ? { signal } : undefined,
     ),
-  saveProduct: (data: Partial<ProductInput>) =>
-    request<{ product: Product }>("/api/products", {
+  // Product writes bump the shared version so every mounted catalog view
+  // (Add food search, the Settings catalog) refetches instead of showing
+  // the list it happened to load earlier.
+  saveProduct: async (data: Partial<ProductInput>) => {
+    const res = await request<{ product: Product }>("/api/products", {
       method: "POST",
       body: JSON.stringify(data),
-    }),
-  updateProduct: (id: string, data: Partial<ProductInput>) =>
-    request<{ product: Product }>(`/api/products/${id}`, {
+    });
+    bumpDataVersion("products");
+    return res;
+  },
+  updateProduct: async (id: string, data: Partial<ProductInput>) => {
+    const res = await request<{ product: Product }>(`/api/products/${id}`, {
       method: "PATCH",
       body: JSON.stringify(data),
-    }),
-  deleteProduct: (id: string) =>
-    request(`/api/products/${id}`, { method: "DELETE" }),
+    });
+    bumpDataVersion("products");
+    return res;
+  },
+  deleteProduct: async (id: string) => {
+    const res = await request(`/api/products/${id}`, { method: "DELETE" });
+    bumpDataVersion("products");
+    return res;
+  },
 
   // Log a saved product by weight — macros scale from the per-100 basis.
   /** The saved catalog first, then Open Food Facts. */
-  lookupBarcode: (code: string, opts?: { autoSave?: boolean }) =>
-    request<{
+  lookupBarcode: async (code: string, opts?: { autoSave?: boolean }) => {
+    const res = await request<{
       source: "saved" | "openfoodfacts" | "none";
       product: (ProductInput & { id?: string }) | null;
       savedProduct?: Product;
       fetchFailed?: boolean;
-    }>(`/api/products/barcode/${encodeURIComponent(code)}${opts?.autoSave ? "?autoSave=1" : ""}`),
+    }>(`/api/products/barcode/${encodeURIComponent(code)}${opts?.autoSave ? "?autoSave=1" : ""}`);
+    // The auto-save happens server-side inside this GET; announce it the
+    // same way an explicit saveProduct does, or mounted catalog views
+    // keep showing the pre-scan list.
+    if (opts?.autoSave && res.savedProduct) {
+      bumpDataVersion("products");
+    }
+    return res;
+  },
 
   getWorkout: (date: string) =>
     request<{ workout: ClientWorkout | null; exerciseStats: Record<string, ExerciseStats> }>(
@@ -463,17 +484,27 @@ export const api = {
     }),
 
   getAiSettings: () => request<AiSettingsResponse>("/api/ai/settings"),
-  saveAiSettings: (data: {
+  // AI settings writes bump the shared version so the (sticky-mounted) AI
+  // chat refetches its provider/model badge and configured gate instead of
+  // showing whatever Settings held when the chat first mounted.
+  saveAiSettings: async (data: {
     provider: AiProvider;
     model: string;
     baseUrl?: string | null;
     apiKey?: string;
-  }) =>
-    request<AiSettingsResponse>("/api/ai/settings", {
+  }) => {
+    const res = await request<AiSettingsResponse>("/api/ai/settings", {
       method: "PUT",
       body: JSON.stringify(data),
-    }),
-  deleteAiSettings: () => request<{ ok: boolean }>("/api/ai/settings", { method: "DELETE" }),
+    });
+    bumpDataVersion("aiSettings");
+    return res;
+  },
+  deleteAiSettings: async () => {
+    const res = await request<{ ok: boolean }>("/api/ai/settings", { method: "DELETE" });
+    bumpDataVersion("aiSettings");
+    return res;
+  },
   listAiModels: (data: { provider: AiProvider; baseUrl?: string | null; apiKey?: string }) =>
     request<{ models: string[] }>("/api/ai/models", {
       method: "POST",

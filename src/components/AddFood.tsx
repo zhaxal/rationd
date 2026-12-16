@@ -22,6 +22,7 @@ import {
   type MacroStrings,
 } from "@/lib/macros";
 import { consumedAtFor, todayStr } from "@/lib/time-client";
+import { useDataVersion } from "@/lib/data-version";
 import { rankRecent } from "@/lib/quick-add-rank";
 import {
   baseUnitFor,
@@ -344,6 +345,12 @@ export default function AddFood({
 
   const query = q.trim();
 
+  // Any product write (saving from this form, a barcode auto-save, the
+  // Settings catalog, an AI run) bumps the shared version; including it
+  // here refetches the current query instead of serving the results that
+  // were fetched before the write.
+  const productsVersion = useDataVersion("products");
+
   useEffect(() => {
     if (query.length < 1) return;
     let live = true;
@@ -386,7 +393,7 @@ export default function AddFood({
       clearTimeout(t);
       controller.abort();
     };
-  }, [query]);
+  }, [query, productsVersion]);
 
   const products = query.length >= 1 && localSearch.forQuery === query ? localSearch.products : [];
   const productsFailed = query.length >= 1 && localSearch.forQuery === query && localSearch.failed;

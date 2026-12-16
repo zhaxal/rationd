@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, type Product } from "@/lib/api-client";
+import { useDataVersion } from "@/lib/data-version";
 import { macroStrings, parseMacros, type MacroStrings } from "@/lib/macros";
 import {
   baseUnitFor,
@@ -45,6 +46,10 @@ export default function ProductsCard() {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
+  // Products written behind this card's back (Add food saves, barcode
+  // auto-saves, AI runs) bump the shared version; refetch when they do
+  // instead of showing the list from when the card mounted.
+  const productsVersion = useDataVersion("products");
 
   const reload = useCallback(() => {
     setReloadSeq((n) => n + 1);
@@ -71,7 +76,7 @@ export default function ProductsCard() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [q, reloadSeq]);
+  }, [q, reloadSeq, productsVersion]);
 
   async function remove(p: Product) {
     try {

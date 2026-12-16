@@ -46,6 +46,14 @@ interface WorkoutCardProps {
   weightUnit: string;
   onToast: (msg: string) => void;
   onWorkoutSaved?: () => void;
+  /**
+   * Bumped by the Dashboard when a workout changed outside this card —
+   * an AI run drafting/logging/importing one, or a wake revalidation.
+   * The card otherwise only loads on mount/date change, so without this
+   * it would keep showing its first reading while the Navigator and
+   * Summary (which already take a refresh trigger) moved on.
+   */
+  refreshTrigger?: number;
 }
 
 interface PendingWorkoutSave {
@@ -111,10 +119,12 @@ export default function WorkoutCard({
   weightUnit,
   onToast,
   onWorkoutSaved,
+  refreshTrigger = 0,
 }: WorkoutCardProps) {
   const unit: WeightUnit = weightUnit === "lb" ? "lb" : "kg";
   const cacheKey = `${userId}:${date}`;
   const [prevCacheKey, setPrevCacheKey] = useState(cacheKey);
+  const [prevRefreshTrigger, setPrevRefreshTrigger] = useState(refreshTrigger);
   const [initial] = useState(() => initialWorkoutView(userId, date));
 
   const [workout, setWorkout] = useState<ClientWorkout | null>(initial.workout);
@@ -147,6 +157,14 @@ export default function WorkoutCard({
   const [showDetails, setShowDetails] = useState<boolean>(false);
   const [copyingLastSession, setCopyingLastSession] = useState(false);
   const [lastSessionInfo, setLastSessionInfo] = useState<{ date: string; title: string } | null>(null);
+
+  // An external workout write (AI run, wake revalidation, import) bumps
+  // refreshTrigger: rerun the load effect, which refetches the server row
+  // and still honors an in-progress local draft over it.
+  if (refreshTrigger !== prevRefreshTrigger) {
+    setPrevRefreshTrigger(refreshTrigger);
+    setReloadSeq((n) => n + 1);
+  }
 
   if (cacheKey !== prevCacheKey) {
     setPrevCacheKey(cacheKey);
@@ -208,7 +226,7 @@ export default function WorkoutCard({
     return () => {
       cancelled = true;
     };
-  }, [date, userId]);
+  }, [date, userId, reloadSeq]);
 
   // Save workout to backend with sequence guard so older requests never discard newer local drafts
   const persistWorkout = useCallback(

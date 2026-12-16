@@ -147,6 +147,12 @@ function Dashboard() {
     }
   }, [router.isReady, dParam, date, writeParams]);
   const [workoutRefreshKey, setWorkoutRefreshKey] = useState(0);
+  // Separate from workoutRefreshKey: that one also bumps on the card's own
+  // saves (so the Navigator/Summary follow along while editing), which
+  // would make the card reload after every autosave. This one only moves
+  // when a workout changed outside the card — AI runs, wake revalidation,
+  // imports — and is the trigger WorkoutCard reloads on.
+  const [workoutExternalRefreshKey, setWorkoutExternalRefreshKey] = useState(0);
   const [email, setEmail] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [urlCopied, setUrlCopied] = useState(false);
@@ -656,20 +662,24 @@ function Dashboard() {
       }
       clearWorkoutSessionCache();
 
-      if (tab === "food") {
-        if (!rolled) {
-          await loadDay(activeDate);
-        }
+      // The shared collections refresh on wake no matter which tab is up.
+      // They used to be fetched only for the visible tab (favorites/weight
+      // on Food, goals alone on AI/Workout), so returning to Food after
+      // backgrounding on another tab showed fresh entries over stale
+      // favorites, weight, and connector key.
+      if (tab === "food" && !rolled) {
+        await loadDay(activeDate);
+      }
 
-        const [{ favorites: favs, recent: rec }, { goals: g }, { logs }] = await Promise.all([
-          api.listFavorites(),
-          api.getGoals(),
-          api.listWeight(),
-        ]);
-        setFavorites(favs);
-        setRecent(rec);
-        setGoals(g);
-        setWeightLogs(logs);
+      const [{ favorites: favs, recent: rec }, { goals: g }, { logs }, { apiKey: key }] =
+        await Promise.all([api.listFavorites(), api.getGoals(), api.listWeight(), api.getApiKey()]);
+      setFavorites(favs);
+      setRecent(rec);
+      setGoals(g);
+      setWeightLogs(logs);
+      setApiKey(key);
+
+      if (tab === "food") {
         loadStrip(stripEnding(activeDate, now)).catch(() => {});
         if (trendsOpen || trendsLoadedRef.current) {
           api
@@ -685,21 +695,11 @@ function Dashboard() {
         }
       } else if (tab === "workout") {
         setWorkoutRefreshKey((k) => k + 1);
-        const { goals: g } = await api.getGoals();
-        setGoals(g);
-      } else if (tab === "ai") {
-        const { goals: g } = await api.getGoals();
-        setGoals(g);
-      } else {
-        const [{ goals: g }, { logs }, { apiKey: key }] = await Promise.all([
-          api.getGoals(),
-          api.listWeight(),
-          api.getApiKey(),
-        ]);
-        setGoals(g);
-        setWeightLogs(logs);
-        setApiKey(key);
+        setWorkoutExternalRefreshKey((k) => k + 1);
       }
+      // AI tab: the chat reconciles its own messages and settings on wake
+      // and visibility; the shared collections above cover the Dashboard
+      // state it can mutate (goals, weight, favorites).
     } catch (error) {
       const status = (error as { status?: number } | null)?.status;
       if (status === 401 || status === 403) {
@@ -1145,6 +1145,7 @@ function Dashboard() {
               weightUnit={goals.weightUnit || "kg"}
               onToast={(m) => toast(m)}
               onWorkoutSaved={() => setWorkoutRefreshKey((k) => k + 1)}
+              refreshTrigger={workoutExternalRefreshKey}
             />
           </DayTransition>
 
@@ -1208,6 +1209,7 @@ function Dashboard() {
               if (flags.workout) {
                 clearWorkoutSessionCache();
                 setWorkoutRefreshKey((k) => k + 1);
+                setWorkoutExternalRefreshKey((k) => k + 1);
               }
               if (flags.goals) {
                 void api.getGoals().then(({ goals: g }) => setGoals(g)).catch(() => {});
@@ -1234,6 +1236,7 @@ function Dashboard() {
           setShowWorkoutImportModal(false);
           clearWorkoutSessionCache();
           setWorkoutRefreshKey((k) => k + 1);
+          setWorkoutExternalRefreshKey((k) => k + 1);
         }}
       />
 

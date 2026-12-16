@@ -43,6 +43,7 @@ import {
   compressImagesSequentially,
   isLikelyImageFile,
 } from "@/lib/image-compress";
+import { useDataVersion } from "@/lib/data-version";
 import ChatMarkdown from "@/components/ChatMarkdown";
 
 const QUICK_PROMPTS = [
@@ -234,6 +235,10 @@ export default function AiChatTab({
   const [reconnecting, setReconnecting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [failedImageUrls, setFailedImageUrls] = useState<Record<string, true>>({});
+  // Bumped by the API client after every AI-settings write (Settings tab).
+  // This tab is sticky-mounted, so without watching the version its
+  // provider/model badge would keep showing the first settings it loaded.
+  const aiSettingsVersion = useDataVersion("aiSettings");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -253,6 +258,8 @@ export default function AiChatTab({
   const lastHandledRunIdRef = useRef<string | null>(null);
   const isStreamBusyRef = useRef(false);
   const mountedUserRef = useRef(userId);
+  const settingsFetchSeqRef = useRef(0);
+  const prevIsVisibleRef = useRef(isVisible);
 
   useEffect(() => {
     onMutatedRef.current = onMutated;
@@ -281,6 +288,32 @@ export default function AiChatTab({
   useEffect(() => {
     mountedUserRef.current = userId;
   }, [userId]);
+
+  // Re-read AI settings on demand. Used for the initial load and again on
+  // every external write signal, tab return, and wake — settings are owned
+  // by the Settings tab, so this component's first fetch goes stale the
+  // moment the user saves a new provider/model/key here.
+  const refreshSettings = useCallback(async () => {
+    const seq = ++settingsFetchSeqRef.current;
+    const activeUserId = mountedUserRef.current;
+    const key = settingsKey;
+    try {
+      const res = await api.getAiSettings();
+      if (settingsFetchSeqRef.current !== seq || mountedUserRef.current !== activeUserId) return;
+      setSettings(res);
+    } catch {
+      // Keep the last known settings; the next wake/visibility refresh retries.
+    } finally {
+      if (settingsFetchSeqRef.current === seq) {
+        setLoadedSettingsKey(key);
+      }
+    }
+  }, [settingsKey]);
+
+  const refreshSettingsRef = useRef(refreshSettings);
+  useEffect(() => {
+    refreshSettingsRef.current = refreshSettings;
+  }, [refreshSettings]);
 
   useEffect(
     () => () => {
@@ -637,6 +670,26 @@ export default function AiChatTab({
     syncFromServerRef.current = syncFromServer;
   }, [syncFromServer]);
 
+  // Settings writes land in the Settings tab while this tab stays mounted
+  // but hidden: follow the shared version so a model/provider/key change
+  // shows up here without a reload — in both directions (first key saved,
+  // key removed). Returning to the AI tab also re-reads settings and
+  // reconciles messages, covering changes made in another tab or device,
+  // which no in-page version bump can see.
+  useEffect(() => {
+    if (aiSettingsVersion > 0) {
+      void refreshSettingsRef.current();
+    }
+  }, [aiSettingsVersion]);
+
+  useEffect(() => {
+    const becameVisible = isVisible && !prevIsVisibleRef.current;
+    prevIsVisibleRef.current = isVisible;
+    if (!becameVisible) return;
+    void refreshSettingsRef.current();
+    void syncFromServerRef.current({});
+  }, [isVisible]);
+
   // Initial hydrate: settings + local drafts/offline queue + canonical server chat
   useEffect(() => {
     let cancelled = false;
@@ -645,15 +698,7 @@ export default function AiChatTab({
     lastHandledRunIdRef.current = null;
     serverActiveRunRef.current = null;
 
-    api
-      .getAiSettings()
-      .then((res) => {
-        if (!cancelled) setSettings(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadedSettingsKey(settingsKey);
-      });
+    void refreshSettingsRef.current();
 
     if (userId) {
       Promise.all([
@@ -739,6 +784,7 @@ export default function AiChatTab({
     const scheduleWakeSync = () => {
       if (wakeTimer) clearTimeout(wakeTimer);
       wakeTimer = setTimeout(() => {
+        void refreshSettingsRef.current();
         void syncFromServerRef.current({ forceSnap: true });
       }, 250);
     };
