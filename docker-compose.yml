@@ -12,6 +12,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-1}
       DATABASE_URL: ${DATABASE_URL:-file:/app/data/diet.db}
       INVITE_CODE: ${INVITE_CODE:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
     volumes:
       - diet_data:/app/data
     networks:
