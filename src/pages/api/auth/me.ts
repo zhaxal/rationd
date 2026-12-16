@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import { isAdminEmail } from "@/lib/admin";
 import { getAuthUser } from "@/lib/get-user";
 
 export default async function handler(
@@ -21,6 +22,7 @@ export default async function handler(
             email: user.email,
             timezone: user.timezone,
             weightUnit: user.weight_unit,
+            isAdmin: isAdminEmail(user.email),
           },
         });
         return;

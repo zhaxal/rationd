@@ -226,7 +226,8 @@ export function extractBearer(req: IncomingMessage): string | null {
   return m ? m[1].trim() : null;
 }
 
-export async function getAuthUser(
+/** Session-cookie auth only (no Bearer API-key fallback). Use for sensitive routes. */
+export async function getSessionUser(
   req: IncomingMessage,
   res?: NextApiResponse,
 ): Promise<AuthUser | null> {
@@ -252,6 +253,15 @@ export async function getAuthUser(
       .executeTakeFirst();
     if (user) return user;
   }
+  return null;
+}
+
+export async function getAuthUser(
+  req: IncomingMessage,
+  res?: NextApiResponse,
+): Promise<AuthUser | null> {
+  const sessionUser = await getSessionUser(req, res);
+  if (sessionUser) return sessionUser;
 
   // Also support Authorization: Bearer <api_key> for REST API callers
   const bearer = extractBearer(req);

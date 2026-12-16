@@ -90,6 +90,7 @@ function Dashboard() {
   });
   const toast = useToast();
   const [ready, setReady] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
 
   // Tab and day live in the URL. Android back now walks the tab history instead
   // of exiting the installed app, and the assistant can link to a specific day.
@@ -262,6 +263,7 @@ function Dashboard() {
     dayReadsRef.current?.invalidate();
     userIdRef.current = null;
     setUserId("");
+    setIsAdmin(false);
     setRestTimerUser("");
     clearRestTimerStorage();
     clearSnapshot();
@@ -467,6 +469,7 @@ function Dashboard() {
         userIdRef.current = user.id;
         setUserId(user.id);
         setRestTimerUser(user.id);
+        setIsAdmin(Boolean(user.isAdmin));
         // A phone gets handed around. Anything stored for a different account
         // goes before this session can render a byte of it.
         clearSnapshotUnless(user.id);
@@ -1174,6 +1177,7 @@ function Dashboard() {
           onOpenWorkoutImport={() => setShowWorkoutImportModal(true)}
           onOpenShortcuts={() => setShowShortcuts(true)}
           logout={logout}
+          isAdmin={isAdmin}
         />
       )}
       </CrossFade>

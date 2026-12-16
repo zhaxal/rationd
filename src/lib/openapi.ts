@@ -193,6 +193,7 @@ export function buildOpenApiDocument(baseUrl?: string) {
             email: { type: "string", format: "email" },
             timezone: { type: "string" },
             weightUnit: { type: "string", enum: [...WEIGHT_UNITS] },
+            isAdmin: { type: "boolean" },
           },
         },
         AuthResponse: {

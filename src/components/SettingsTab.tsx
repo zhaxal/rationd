@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { UploadCloud } from "lucide-react";
+import { Shield, UploadCloud } from "lucide-react";
 import type { Goals } from "@/lib/api-client";
 import ThemeToggle from "@/components/ThemeToggle";
 import AiSettingsCard from "@/components/AiSettingsCard";
@@ -33,6 +33,7 @@ interface Props {
   onOpenWorkoutImport: () => void;
   onOpenShortcuts: () => void;
   logout: () => Promise<void>;
+  isAdmin?: boolean;
 }
 
 export default function SettingsTab({
@@ -54,6 +55,7 @@ export default function SettingsTab({
   onOpenWorkoutImport,
   onOpenShortcuts,
   logout,
+  isAdmin = false,
 }: Props) {
   const [showMcpDetails, setShowMcpDetails] = useState(false);
   const [showImportExportDetails, setShowImportExportDetails] = useState(false);
@@ -70,6 +72,25 @@ export default function SettingsTab({
       </div>
 
       <InstallPwaCard />
+
+      {isAdmin && (
+        <section className="panel mt-2 p-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="inline-flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-wider text-ink-dim">
+                <Shield size={13} aria-hidden="true" className="text-accent" />
+                Admin
+              </h2>
+              <p className="mt-1 text-2xs text-ink-faint">
+                Admin panel access is limited to a whitelisted email.
+              </p>
+            </div>
+            <Link href="/admin" className="btn btn-primary shrink-0">
+              Open
+            </Link>
+          </div>
+        </section>
+      )}
 
       <GoalsCard
         goals={goals}

@@ -217,7 +217,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  me: () => request<{ user: { id: string; email: string } }>("/api/auth/me"),
+  me: () => request<{ user: { id: string; email: string; timezone?: string; weightUnit?: string; isAdmin?: boolean } }>("/api/auth/me"),
   login: (email: string, password: string) =>
     request("/api/auth/login", {
       method: "POST",

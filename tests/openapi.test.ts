@@ -39,7 +39,9 @@ describe("OpenAPI completeness", () => {
         routePath === "/auth/{...all}" ||
         routePath === "/mcp" ||
         routePath === "/openapi.json" ||
-        routePath === "/scalar.js"
+        routePath === "/scalar.js" ||
+        // Internal, session-only admin UI endpoint — intentionally not in public API docs.
+        routePath === "/admin/overview"
       ) {
         continue;
       }
